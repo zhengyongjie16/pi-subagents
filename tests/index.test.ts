@@ -288,25 +288,23 @@ test('keeps model-facing guidance compact without losing async contracts', () =>
     assert.match(description, /working directory.*not.*conversation/i);
     assert.match(description, /returns on .*acceptance/i);
     assert.match(description, /results.*errors.*arrive automatically/i);
-    assert.match(description, /continue other.*work/i);
-    assert.ok(description.includes("wait_agent only when blocked"));
-    assert.equal(spawn.parameters.properties.task_name.description, "Task name for the new subagent. Use lowercase letters, digits, and underscores. Unique in the parent session.");
+    assert.match(description, /continue independent work.*blocked.*use wait_agent instead of polling list_agents/i);
+    assert.match(spawn.parameters.properties.task_name.description, /unique.*parent session.*ASCII letters.*slash-separated.*review\/parser-1/i);
     assert.ok(spawn.parameters.properties.message.description.includes("Self-contained task: context, paths, constraints, and expected output"));
     assert.equal(spawn.parameters.properties.agent_type.description, "Name of a listed template. Omit to spawn without a template.");
     const wait = f.tools.get("wait_agent");
     assert.deepEqual(Object.keys(wait.parameters.properties), ["timeout_ms"]);
-    assert.ok(wait.description.includes("completion or error notification from any subagent"));
-    assert.ok(wait.description.includes("new input arrives in the parent session"));
-    assert.ok(wait.description.includes("Does not return the content; returns either a notification acknowledgment"));
-    assert.ok(wait.description.includes("When calling wait_agent, prefer longer waits (minutes) to avoid busy polling."));
+    assert.match(wait.description, /completion or error notification.*new parent input.*timeout/i);
+    assert.match(wait.description, /only \{message, timed_out\}.*arrive separately/i);
+    assert.match(wait.description, /not mean all agents finished.*minutes.*only if still blocked/i);
     assert.ok(f.tools.get("send_message").description.includes("input acceptance, not completion"));
     const interrupt = f.tools.get("interrupt_agent");
-    assert.equal(interrupt.description, "Interrupt an agent's current run, if any. The agent remains available for messages and follow-up tasks.");
+    assert.match(interrupt.description, /interruption.*current run.*send_message for follow-up/i);
     assert.equal(interrupt.parameters.properties.target.description, "Current-session task name to interrupt (from spawn_agent).");
     const list = f.tools.get("list_agents");
-    assert.equal(list.description, "List resident subagents in this session. Optionally filter by task-path prefix.");
+    assert.match(list.description, /non-blocking snapshot.*resident.*do not poll.*use wait_agent/i);
     assert.deepEqual(Object.keys(list.parameters.properties), ["path_prefix"]);
-    assert.equal(list.parameters.properties.path_prefix.description, "Task-path prefix filter without a trailing slash. Omit to list all resident agents.");
+    assert.match(list.parameters.properties.path_prefix.description, /task path and its descendants.*omit to list all resident agents/i);
     const checkBudget = () => {
       let chars = 0;
       for (const tool of f.tools.values()) {
@@ -326,6 +324,7 @@ test('keeps model-facing guidance compact without losing async contracts', () =>
     fs.writeFileSync(config, JSON.stringify({ models: ["test/fake"] }));
     await f.emit("session_start");
     assert.equal(spawn.description, description, "routing belongs in parameter schemas, not duplicated prose");
+    assert.match(spawn.parameters.properties.thinking.description, /template setting.*parent effort as fallback/i);
     checkBudget();
     await f.emit("session_shutdown", { reason: "quit" });
   `,
@@ -941,7 +940,7 @@ test('validates timeout-only arguments and clamps the minimum with a test-local 
     await extension(f.pi);
     await f.emit("session_start");
     const tool = f.tools.get("wait_agent");
-    assert.equal(tool.parameters.properties.timeout_ms.description, "Timeout in milliseconds. Defaults to 30000, min 10000, max 3600000.");
+    assert.match(tool.parameters.properties.timeout_ms.description, /omitted or null: 30000.*below 10000.*raised.*above 3600000.*rejected/i);
     assert.equal(Value.Check(tool.parameters, {}), true);
     assert.equal(Value.Check(tool.parameters, { timeout_ms: null }), true);
     for (const timeout_ms of [-100, 0, 1, 9999, 10000])
@@ -1690,8 +1689,7 @@ test.each(runtimes)(
       const spawnTool = () => session.getToolDefinition("spawn_agent");
       const schema = JSON.stringify(spawnTool().parameters);
       const checkDescription = (description, firstLine) => {
-        assert.match(description, /continue other.*work/i);
-        assert.ok(description.includes("wait_agent only when blocked"));
+        assert.match(description, /continue independent work.*use wait_agent instead of polling list_agents/i);
         assert.ok(description.includes("  Description:\n    " + firstLine + "\n    <rules>\n      <rule>Reuse & trust.</rule>\n    </rules>\n    Give exact paths.\n    - Narrow scope."), description);
         assert.ok(description.includes("model: test/fake — thinking: off"), description);
         assert.ok(!description.includes("Child template instructions."));

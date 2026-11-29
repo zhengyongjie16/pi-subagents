@@ -432,7 +432,7 @@ export default async function index_(pi: ExtensionAPI) {
     name: 'spawn_agent',
     label: 'Spawn Agent',
     get description() {
-      return `Spawn a subagent for a well-scoped task, sharing your working directory but not your conversation. Returns on task acceptance; results and errors arrive automatically as notifications. Continue other work; use wait_agent only when blocked.
+      return `Spawn a subagent for a well-scoped task. It shares your working directory, not your conversation. Returns on task acceptance; results and errors arrive automatically as notifications. Continue independent work. When blocked on a result, use wait_agent instead of polling list_agents.
 
 Agent templates:
 ${getAgentDefinitionsDescription()}`;
@@ -441,7 +441,7 @@ ${getAgentDefinitionsDescription()}`;
       return Type.Object({
         task_name: Type.String({
           description:
-            'Task name for the new subagent. Use lowercase letters, digits, and underscores. Unique in the parent session.',
+            'Unique task name in this parent session. Use ASCII letters, digits, _ or - in each slash-separated segment (e.g. review/parser-1).',
         }),
         message: Type.String({
           description: 'Self-contained task: context, paths, constraints, and expected output.',
@@ -466,7 +466,7 @@ ${getAgentDefinitionsDescription()}`;
                 Type.Unsafe<ThinkingLevel>(
                   StringEnum(THINKING_LEVELS, {
                     description:
-                      'Reasoning effort override for the new subagent. Omit to inherit the parent effort.',
+                      'Reasoning effort override. Omit to use the template setting, then the parent effort as fallback.',
                   }),
                 ),
               ),
@@ -646,12 +646,12 @@ ${getAgentDefinitionsDescription()}`;
     name: 'wait_agent',
     label: 'Wait Agent',
     description:
-      'Wait for a completion or error notification from any subagent. The wait also ends early when new input arrives in the parent session. Does not return the content; returns either a notification acknowledgment, an interruption summary for new input, or a timeout summary if no activity arrives before the deadline. When calling wait_agent, prefer longer waits (minutes) to avoid busy polling.',
+      'Wait for any subagent completion or error notification, new parent input, or timeout. Returns only {message, timed_out}; notifications and input arrive separately. A wake-up does not mean all agents finished. Prefer waits of minutes; wait again only if still blocked.',
     parameters: Type.Object(
       {
         timeout_ms: Type.Optional(
           Type.Union([Type.Integer(), Type.Null()], {
-            description: `Timeout in milliseconds. Defaults to ${DEFAULT_WAIT_TIMEOUT_MS}, min ${MIN_WAIT_TIMEOUT_MS}, max ${MAX_WAIT_TIMEOUT_MS}.`,
+            description: `Milliseconds. Omitted or null: ${DEFAULT_WAIT_TIMEOUT_MS}. Values below ${MIN_WAIT_TIMEOUT_MS} are raised to the minimum; above ${MAX_WAIT_TIMEOUT_MS} are rejected.`,
           }),
         ),
       },
@@ -708,14 +708,15 @@ ${getAgentDefinitionsDescription()}`;
   pi.registerTool({
     name: 'list_agents',
     label: 'List Agents',
-    description: 'List resident subagents in this session. Optionally filter by task-path prefix.',
+    description:
+      'Take a non-blocking snapshot of resident subagents in this session to check status or re-read a result. Do not poll for completion; use wait_agent when blocked.',
     parameters: Type.Object(
       {
         path_prefix: Type.Optional(
           Type.String({
             pattern: TASK_PATH_PATTERN,
             description:
-              'Task-path prefix filter without a trailing slash. Omit to list all resident agents.',
+              'Match this task path and its descendants (e.g. review matches review/parser-1). Omit to list all resident agents.',
           }),
         ),
       },
@@ -776,7 +777,7 @@ ${getAgentDefinitionsDescription()}`;
     name: 'send_message',
     label: 'Send Message',
     description:
-      'Send a message to an existing agent. Steer it if running, or start a new turn with its history if idle. Returns on input acceptance, not completion.',
+      'Steer a running subagent, or start a new turn with its history if idle. Returns on input acceptance, not completion.',
     parameters: Type.Object({
       target: Type.String({
         description: 'Current-session task name to message (from spawn_agent).',
@@ -827,7 +828,7 @@ ${getAgentDefinitionsDescription()}`;
     name: 'interrupt_agent',
     label: 'Interrupt Agent',
     description:
-      "Interrupt an agent's current run, if any. The agent remains available for messages and follow-up tasks.",
+      "Request interruption of a subagent's current run, if any. Use send_message for follow-up work.",
     parameters: Type.Object({
       target: Type.String({
         description: 'Current-session task name to interrupt (from spawn_agent).',
