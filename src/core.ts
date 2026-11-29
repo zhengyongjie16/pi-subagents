@@ -60,7 +60,7 @@ async function boundedWait<T>(
     if (onAbort) signal?.removeEventListener('abort', onAbort);
   }
 }
-export const DEFAULT_RETENTION_DAYS = 14;
+export const DEFAULT_RETENTION_DAYS = 7;
 export const DEFAULT_MODEL_RESPONSE_TIMEOUT_MS = 10 * 60_000;
 export const DEFAULT_MAX_AGENTS = 5;
 const ACTIVITY_PERSIST_INTERVAL_MS = 5_000;
