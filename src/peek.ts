@@ -1,5 +1,6 @@
 import type {
   ContextUsage,
+  FileEntry,
   Theme,
   ToolDefinition,
   ToolExecutionOptions,
@@ -31,6 +32,7 @@ import {
 } from '@earendil-works/pi-tui';
 import * as fs from 'node:fs';
 import * as net from 'node:net';
+import { StringDecoder } from 'node:string_decoder';
 import {
   formatContextUsage,
   getSocketPath,
@@ -65,6 +67,51 @@ export function formatAgentSpecLines(
   return [`Model: ${info.provider}/${info.modelId}`, `Thinking: ${info.thinking || 'off'}`];
 }
 
+/** Only scan new data; assemble a spanning line once its delimiter arrives. */
+function consumeLines(chunk: string, pending: string[], onLine: (line: string) => void): void {
+  let start = 0;
+  for (let end; (end = chunk.indexOf('\n', start)) !== -1; start = end + 1) {
+    let line = chunk.slice(start, end);
+    if (pending.length) {
+      pending.push(line);
+      line = pending.join('');
+      pending.length = 0;
+    }
+    onLine(line);
+  }
+  if (start < chunk.length) pending.push(chunk.slice(start));
+}
+
+function readSessionSnapshot(file: string): { entries: FileEntry[]; size: number } {
+  const fd = fs.openSync(file, 'r');
+  try {
+    // Keep only one block and the unfinished line in addition to parsed history.
+    const buffer = Buffer.allocUnsafe(1024 * 1024);
+    const decoder = new StringDecoder('utf8');
+    const pending: string[] = [];
+    const entries: FileEntry[] = [];
+    const parseLine = (line: string) => {
+      if (!line.trim()) return;
+      try {
+        const entry = JSON.parse(line) as FileEntry;
+        if (entry) entries.push(entry);
+      } catch {
+        // Like Pi's session loader, ignore malformed entries, including a partial tail.
+      }
+    };
+    let size = 0;
+    for (let count; (count = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0; ) {
+      size += count;
+      consumeLines(decoder.write(buffer.subarray(0, count)), pending, parseLine);
+    }
+    consumeLines(decoder.end(), pending, parseLine);
+    if (pending.length) parseLine(pending.join(''));
+    return { entries, size };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export class SubagentPeekOverlay {
   private readonly sessionFile: string;
   private readonly cwd: string;
@@ -78,7 +125,6 @@ export class SubagentPeekOverlay {
   private scrollOffset = 0;
   private followMode = true;
   private socket: net.Socket | null = null;
-  private socketBuffer = '';
   private status: 'thinking' | 'streaming' | 'calling' | 'tool' | 'done' = 'done';
   private readonly assistantStream = new RpcAssistantStreamState();
   private streamingComponent: AssistantMessageComponent | null = null;
@@ -126,15 +172,19 @@ export class SubagentPeekOverlay {
 
   private loadSession(): boolean {
     try {
-      if (!fs.existsSync(this.sessionFile)) return false;
-      this.sessionManager = SessionManager.open(this.sessionFile);
-      this.lastFileSize = fs.statSync(this.sessionFile).size;
-      this.historyDirty = false;
-      return true;
-    } catch {
-      this.sessionManager = null;
-      return false;
-    }
+      const { entries, size } = readSessionSnapshot(this.sessionFile);
+      const header = entries[0];
+      if (header?.type === 'session' && typeof header.id === 'string') {
+        // Opening a persisted session can initialize, repair, or migrate its file.
+        this.sessionManager = SessionManager.inMemory(this.cwd, undefined, entries);
+        this.lastFileSize = size;
+        this.historyDirty = false;
+        return true;
+      }
+    } catch {}
+    // Keep the last usable history and retry even if the file returns to the old size.
+    if (this.sessionManager) this.historyDirty = true;
+    return false;
   }
 
   private finishToolComponents(): void {
@@ -231,12 +281,13 @@ export class SubagentPeekOverlay {
       const socket = net.connect(getSocketPath(this.info.id));
       socket.setEncoding('utf8');
       this.socket = socket;
-      this.socketBuffer = '';
+      const pending: string[] = [];
       socket.on('error', () => {
         if (this.disposed || this.socket !== socket) return;
         socket.destroy();
       });
       socket.on('close', () => {
+        pending.length = 0;
         if (this.disposed || this.socket !== socket) return;
         this.socket = null;
         this.refreshContextUsage();
@@ -249,10 +300,11 @@ export class SubagentPeekOverlay {
       });
       socket.on('data', (data) => {
         if (this.disposed || this.socket !== socket) return;
-        this.socketBuffer += data;
-        const lines = this.socketBuffer.split('\n');
-        this.socketBuffer = lines.pop() ?? '';
+        const lines: string[] = [];
+        consumeLines(data.toString(), pending, (line) => lines.push(line));
+        // Commit the unfinished tail before handlers can close or replace the socket.
         for (const line of lines) {
+          if (this.disposed || this.socket !== socket) break;
           if (!line.trim()) continue;
           try {
             this.handleEvent(JSON.parse(line));

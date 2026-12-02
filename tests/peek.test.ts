@@ -1931,7 +1931,7 @@ describe('overlay creation paths and native lifecycle', () => {
       ...final,
       timestamp: 1001,
     });
-    const open = spyOn(SessionManager, 'open');
+    const load = spyOn(overlay as any, 'loadSession');
     try {
       const requests = requestRender.mock.calls.length;
       for (let index = 0; index < 3; index++) {
@@ -1945,16 +1945,16 @@ describe('overlay creation paths and native lifecycle', () => {
         expect(overlay['pendingTools'].get('call-1')!.component).toBe(component);
         expect(overlay['sessionManager']).toBe(snapshot);
         expect(overlay['lastFileSize']).toBe(previousSize);
-        expect(open).not.toHaveBeenCalled();
+        expect(load).not.toHaveBeenCalled();
         expect(requestRender.mock.calls).toHaveLength(requests);
       }
       overlay['poll']();
-      expect(open).not.toHaveBeenCalled();
+      expect(load).not.toHaveBeenCalled();
       const size = fs.statSync(file).size;
       overlay['handleEvent']({ type: 'tool_execution_end', toolCallId: 'call-1', result: final });
       expect(clock!.nativeTimers()).toHaveLength(0);
       overlay['poll']();
-      expect(open).toHaveBeenCalledTimes(1);
+      expect(load).toHaveBeenCalledTimes(1);
       expect(overlay['lastFileSize']).toBe(size);
       expect(overlay['historyDirty']).toBe(false);
       expect(overlay['sessionManager']!.buildSessionContext().messages.at(-1)).toMatchObject({
@@ -1969,9 +1969,9 @@ describe('overlay creation paths and native lifecycle', () => {
       reference.updateResult(final);
       expectNativeLines(restored, reference);
       overlay['poll']();
-      expect(open).toHaveBeenCalledTimes(1);
+      expect(load).toHaveBeenCalledTimes(1);
     } finally {
-      open.mockRestore();
+      load.mockRestore();
     }
   });
 
@@ -1999,11 +1999,11 @@ describe('overlay creation paths and native lifecycle', () => {
     const previousSize = overlay['lastFileSize'];
     const cached = overlay['cachedLines'];
     const offset = overlay['scrollOffset'];
-    const open = spyOn(SessionManager, 'open');
+    const load = spyOn(overlay as any, 'loadSession');
     try {
       session.appendMessage(message);
       for (let index = 0; index < 3; index++) overlay['poll']();
-      expect(open).not.toHaveBeenCalled();
+      expect(load).not.toHaveBeenCalled();
       expect(overlay['historyDirty']).toBe(true);
       expect(overlay['sessionManager']).toBe(snapshot);
       expect(overlay['lastFileSize']).toBe(previousSize);
@@ -2013,7 +2013,7 @@ describe('overlay creation paths and native lifecycle', () => {
       overlay['handleEvent']({ type: 'message_end', message });
       expect(overlay['streamingComponent']).toBeNull();
       overlay['poll']();
-      expect(open).toHaveBeenCalledTimes(1);
+      expect(load).toHaveBeenCalledTimes(1);
       expect(overlay['historyDirty']).toBe(false);
       expect(overlay['lastFileSize']).toBe(fs.statSync(session.getSessionFile()!).size);
       expect(overlay['sessionManager']!.buildSessionContext().messages.at(-1)).toMatchObject(
@@ -2026,9 +2026,9 @@ describe('overlay creation paths and native lifecycle', () => {
         'streamed final response',
       );
       overlay['poll']();
-      expect(open).toHaveBeenCalledTimes(1);
+      expect(load).toHaveBeenCalledTimes(1);
     } finally {
-      open.mockRestore();
+      load.mockRestore();
     }
   });
 
@@ -2046,44 +2046,42 @@ describe('overlay creation paths and native lifecycle', () => {
       start(overlay);
       overlay['socket'] = { connecting: false, destroyed: false, destroy() {} } as any;
       const previousSize = overlay['lastFileSize'];
-      const open = spyOn(SessionManager, 'open');
+      const load = spyOn(overlay as any, 'loadSession');
       try {
         session.appendMessage({ role: 'user', content: 'temporary tail', timestamp: 1001 });
         overlay['poll']();
         expect(overlay['historyDirty']).toBe(true);
-        expect(open).not.toHaveBeenCalled();
+        expect(load).not.toHaveBeenCalled();
         fs.writeFileSync(file, original.replace('old content', 'new content'));
         expect(fs.statSync(file).size).toBe(previousSize);
         overlay['poll']();
         expect(overlay['historyDirty']).toBe(true);
-        expect(open).not.toHaveBeenCalled();
+        expect(load).not.toHaveBeenCalled();
         overlay['handleEvent']({
           type: 'tool_execution_end',
           toolCallId: 'call-1',
           result: textResult('completed'),
         });
         if (failOnce) {
-          open.mockImplementationOnce(() => {
-            throw new Error('temporary session read failure');
-          });
+          load.mockReturnValueOnce(false);
           const children = [...overlay['chatContainer'].children];
           overlay['poll']();
-          expect(open).toHaveBeenCalledTimes(1);
+          expect(load).toHaveBeenCalledTimes(1);
           expect(overlay['historyDirty']).toBe(true);
           expect(overlay['lastFileSize']).toBe(previousSize);
           expect(overlay['chatContainer'].children).toEqual(children);
         }
         overlay['poll']();
-        expect(open).toHaveBeenCalledTimes(failOnce ? 2 : 1);
+        expect(load).toHaveBeenCalledTimes(failOnce ? 2 : 1);
         expect(overlay['historyDirty']).toBe(false);
         expect(overlay['sessionManager']!.buildSessionContext().messages[0]).toMatchObject({
           role: 'user',
           content: 'new content',
         });
         overlay['poll']();
-        expect(open).toHaveBeenCalledTimes(failOnce ? 2 : 1);
+        expect(load).toHaveBeenCalledTimes(failOnce ? 2 : 1);
       } finally {
-        open.mockRestore();
+        load.mockRestore();
       }
     },
   );
@@ -2115,27 +2113,25 @@ describe('overlay creation paths and native lifecycle', () => {
       expect(overlay['lastFileSize']).toBe(previousSize);
       fs.writeFileSync(file, original.replace('chat_line_100', 'chat_line_999'));
       expect(fs.statSync(file).size).toBe(previousSize);
-      const open = spyOn(SessionManager, 'open').mockImplementationOnce(() => {
-        throw new Error('temporary explicit session read failure');
-      });
+      const load = spyOn(overlay as any, 'loadSession').mockReturnValueOnce(false);
       try {
         if (transition === 'close') socket.emit('close');
         else overlay['handleEvent']({ type: transition });
-        expect(open).toHaveBeenCalledTimes(1);
+        expect(load).toHaveBeenCalledTimes(1);
         expect(clock!.nativeTimers()).toHaveLength(0);
         expect(component['isPartial']).toBe(false);
         expect(overlay['pendingTools'].size).toBe(0);
         expect(overlay['assistantStream'].message).toBeNull();
         expect(overlay['historyDirty']).toBe(true);
         overlay['poll']();
-        expect(open).toHaveBeenCalledTimes(2);
+        expect(load).toHaveBeenCalledTimes(2);
         expect(overlay['historyDirty']).toBe(false);
         overlay.handleInput('G');
         expect(stripVTControlCharacters(overlay.render(80).join('\n'))).toContain('chat_line_999');
         overlay['poll']();
-        expect(open).toHaveBeenCalledTimes(2);
+        expect(load).toHaveBeenCalledTimes(2);
       } finally {
-        open.mockRestore();
+        load.mockRestore();
       }
     },
   );
@@ -2206,6 +2202,140 @@ describe('overlay creation paths and native lifecycle', () => {
   );
 });
 
+describe('read-only history snapshots', () => {
+  const timestamp = '2026-01-01T00:00:00.000Z';
+
+  function historyFile() {
+    const directory = fs.mkdtempSync(join(tmpdir(), 'pi-peek-readonly-'));
+    temporaryDirectories.push(directory);
+    return { directory, file: join(directory, 'agent.jsonl') };
+  }
+
+  test('leaves an initializing file empty for its writer and shows history once written', () => {
+    const { directory, file } = historyFile();
+    fs.closeSync(fs.openSync(file, 'wx'));
+    const { overlay } = createOverlay({}, file, undefined, {
+      cwd: directory,
+      status: 'pending_init',
+    });
+    expect(fs.statSync(file).size).toBe(0);
+    expect(overlay['sessionManager']).toBeNull();
+
+    const writer = SessionManager.open(file, directory, directory);
+    writer.appendMessage({
+      role: 'user',
+      content: 'written by the child',
+      timestamp: Date.parse(timestamp),
+    });
+    overlay['poll']();
+    expect(overlay['sessionManager']?.getHeader()?.cwd).toBe(directory);
+    expect(overlay.render(80).join('\n')).toContain('written by the child');
+  });
+
+  test.each([1, 2, 3])(
+    'reads v%i history without migrating or adding a newline on disk',
+    (version) => {
+      const { directory, file } = historyFile();
+      const header = { type: 'session', version, id: randomUUID(), cwd: directory, timestamp };
+      const message = { role: 'user', content: '保留原文 😀', timestamp: Date.parse(timestamp) };
+      const entry = {
+        type: 'message',
+        timestamp,
+        ...(version > 1 ? { id: 'read-test', parentId: null } : {}),
+        message,
+      };
+      const original = Buffer.from(
+        JSON.stringify(header) + '\n' + JSON.stringify(entry) + (version === 3 ? '' : '\n'),
+      );
+      fs.writeFileSync(file, original);
+
+      const { overlay } = createOverlay({}, file);
+      expect(overlay['sessionManager']?.getHeader()?.version).toBe(3);
+      expect(overlay['sessionManager']?.buildSessionContext().messages).toEqual([message]);
+      expect(fs.readFileSync(file).equals(original)).toBe(true);
+      expect(overlay['lastFileSize']).toBe(original.length);
+    },
+  );
+
+  test('does not damage an unfinished multi-block record while the writer is appending', () => {
+    const { directory, file } = historyFile();
+    const header = { type: 'session', version: 3, id: randomUUID(), cwd: directory, timestamp };
+    const message = {
+      role: 'user',
+      content: 'x'.repeat(1024 * 1024) + '保留末尾 😀',
+      timestamp: Date.parse(timestamp),
+    };
+    const record = Buffer.from(
+      JSON.stringify({ type: 'message', id: 'tail', parentId: null, timestamp, message }) + '\n',
+    );
+    const split = record.indexOf(Buffer.from('😀')) + 1;
+    const before = Buffer.concat([
+      Buffer.from(JSON.stringify(header) + '\n'),
+      record.subarray(0, split),
+    ]);
+    fs.writeFileSync(file, before);
+
+    const { overlay } = createOverlay({}, file);
+    expect(overlay['sessionManager']?.buildSessionContext().messages).toEqual([]);
+    expect(fs.readFileSync(file).equals(before)).toBe(true);
+    fs.appendFileSync(file, record.subarray(split));
+    overlay['poll']();
+    const messages = overlay['sessionManager']?.buildSessionContext().messages;
+    expect(messages?.length).toBe(1);
+    const restored = messages?.[0];
+    expect(restored?.role === 'user' && restored.content === message.content).toBe(true);
+    expect(overlay['lastFileSize']).toBe(fs.statSync(file).size);
+  });
+
+  test('retains a usable snapshot during a failed reload and retries a same-size replacement', () => {
+    const { overlay, session } = createSavedOverlay();
+    const file = session.getSessionFile()!;
+    const original = fs.readFileSync(file, 'utf8');
+    const previous = overlay['sessionManager'];
+    const previousSize = overlay['lastFileSize'];
+    fs.writeFileSync(file, '{"type":"sess');
+    overlay['handleEvent']({ type: 'sync' });
+    expect(overlay['sessionManager']).toBe(previous);
+    expect(overlay['lastFileSize']).toBe(previousSize);
+    expect(overlay['historyDirty']).toBe(true);
+    expect(fs.readFileSync(file, 'utf8')).toBe('{"type":"sess');
+
+    fs.writeFileSync(file, original.replace('chat_line_100', 'chat_line_999'));
+    expect(fs.statSync(file).size).toBe(previousSize);
+    overlay['poll']();
+    expect(overlay['sessionManager']).not.toBe(previous);
+    expect(overlay['historyDirty']).toBe(false);
+    expect(overlay.render(80).join('\n')).toContain('chat_line_999');
+  });
+
+  test('polls again for bytes appended after a snapshot reached EOF', () => {
+    const { overlay, session } = createSavedOverlay();
+    const file = session.getSessionFile()!;
+    const previousSize = fs.statSync(file).size;
+    const late = { role: 'user' as const, content: 'after snapshot EOF', timestamp: 1000 };
+    const readSync = fs.readSync;
+    let appended = false;
+    const read = spyOn(fs, 'readSync').mockImplementation((...args: any[]) => {
+      const count = (readSync as any)(...args) as number;
+      if (count === 0 && !appended) {
+        appended = true;
+        session.appendMessage(late);
+      }
+      return count;
+    });
+    try {
+      overlay['handleEvent']({ type: 'sync' });
+    } finally {
+      read.mockRestore();
+    }
+    expect(appended).toBe(true);
+    expect(overlay['lastFileSize']).toBe(previousSize);
+    expect(fs.statSync(file).size).toBeGreaterThan(previousSize);
+    overlay['poll']();
+    expect(overlay['sessionManager']?.buildSessionContext().messages.at(-1)).toEqual(late);
+  });
+});
+
 test('preserves UTF-8 text and tool arguments across every socket byte boundary', () => {
   const { overlay } = createOverlay();
   // Use a real stream decoder without relying on TCP to preserve write boundaries.
@@ -2236,16 +2366,59 @@ test('preserves UTF-8 text and tool arguments across every socket byte boundary'
       socket.write(payload.subarray(0, split));
       socket.write(payload.subarray(split));
       expect(handleEvent.mock.calls.map(([event]) => event)).toEqual(events);
-      expect(overlay['socketBuffer']).toBe('');
     }
     handleEvent.mockClear();
     for (const byte of payload) socket.write(Buffer.from([byte]));
     expect(handleEvent.mock.calls.map(([event]) => event)).toEqual(events);
-    expect(overlay['socketBuffer']).toBe('');
   } finally {
     overlay.dispose();
     connect.mockRestore();
     handleEvent.mockRestore();
+  }
+});
+
+test('delivers a long socket line once, skips bad lines and drops a half-line on reconnect', () => {
+  const { overlay } = createOverlay();
+  const first = new PassThrough();
+  const second = new PassThrough();
+  const connect = spyOn(net, 'connect')
+    .mockReturnValueOnce(first as any)
+    .mockReturnValueOnce(second as any);
+  const received: { type: string; text?: string }[] = [];
+  const handleEvent = spyOn(overlay as any, 'handleEvent').mockImplementation((event: any) => {
+    if (event.type === 'throws') throw new Error('test event failure');
+    received.push(event);
+    if (event.type === 'reconnect') {
+      first.emit('close');
+      overlay['connectSocket']();
+    }
+  });
+  try {
+    overlay['connectSocket']();
+    const large = { type: 'tool_execution_update', text: '中'.repeat(128 * 1024) + '😀' };
+    const frame = Buffer.from(JSON.stringify(large));
+    for (let i = 0; i < frame.length; i += 4096) first.write(frame.subarray(i, i + 4096));
+    expect(received).toHaveLength(0);
+    first.write('\n\ninvalid\n{"type":"throws"}\n{"type":"next"}\r\n{"type":"split');
+    expect(received.map((event) => event.type)).toEqual(['tool_execution_update', 'next']);
+    expect(received[0].text === large.text).toBe(true);
+    first.write('"}\n{"type":"reconnect"}\n{"type":"stale"}\n{"type":"unfinished');
+    first.write('"}\n{"type":"late old frame"}\n');
+    second.write('{"type":"sync"}\n{"type":"settled"}\n');
+    expect(received.map((event) => event.type)).toEqual([
+      'tool_execution_update',
+      'next',
+      'split',
+      'reconnect',
+      'sync',
+      'settled',
+    ]);
+  } finally {
+    overlay.dispose();
+    first.destroy();
+    second.destroy();
+    handleEvent.mockRestore();
+    connect.mockRestore();
   }
 });
 
