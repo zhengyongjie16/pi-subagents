@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { isAbsolute, relative, sep } from 'node:path';
 import type {
   ExtensionAPI,
@@ -29,7 +30,6 @@ import {
   getRunsDir,
   loadSubagentConfig,
   previewText,
-  TASK_PATH_PATTERN,
   THINKING_LEVELS,
   type AgentCompletionEvent,
   type AgentInfo,
@@ -48,40 +48,22 @@ import {
 import { AgentSummaryWidget, type AgentStatusCounts } from './widget.js';
 
 type ToolRenderContext = Parameters<NonNullable<ToolRenderers['renderResult']>>[3];
-type InputActivity = 'MailboxActivity' | 'Steered';
-type InputWaitOutcome = InputActivity | 'TimedOut';
-
-const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
-const MIN_WAIT_TIMEOUT_MS = 10_000;
-const MAX_WAIT_TIMEOUT_MS = 3_600_000;
-
-const agentStatusSchema = Type.Union([
-  Type.Literal('pending_init'),
-  Type.Literal('running'),
-  Type.Literal('interrupted'),
-  Type.Object(
-    { completed: Type.Union([Type.String(), Type.Null()]) },
-    { additionalProperties: false },
-  ),
-  Type.Object({ errored: Type.String() }, { additionalProperties: false }),
-]);
+type PendingActivity = (
+  | { kind: 'MailboxActivity'; notificationId: string }
+  | { kind: 'Steered' }
+) & { usedInContext?: number };
+type InputActivity = PendingActivity['kind'];
 
 function textResult(text: string, details?: any) {
   return { content: [{ type: 'text' as const, text }], details };
 }
 
-interface BoundedText {
-  text: string;
-  fullOutputPath?: string;
-  truncated?: true;
-}
-
-function boundedText(
-  text: string,
-  maxBytes = DEFAULT_MAX_BYTES,
-  maxLines = DEFAULT_MAX_LINES,
-): BoundedText {
-  const truncation = truncateHead(text, { maxBytes, maxLines });
+function boundedText(text: string): { text: string; fullOutputPath?: string } {
+  // Leave room for the notification wrapper and truncation notice.
+  const truncation = truncateHead(text, {
+    maxBytes: DEFAULT_MAX_BYTES - 1024,
+    maxLines: DEFAULT_MAX_LINES - 4,
+  });
   if (!truncation.truncated) return { text };
   const preview = `${truncation.content}\n\n[Output truncated: ${truncation.outputLines} of ${truncation.totalLines} lines (${formatSize(truncation.outputBytes)} of ${formatSize(truncation.totalBytes)}).`;
   try {
@@ -89,12 +71,10 @@ function boundedText(
     return {
       text: `${preview} Full output saved to: ${fullOutputPath}]`,
       fullOutputPath,
-      truncated: true,
     };
   } catch (error) {
     return {
       text: `${preview} Could not save full output: ${formatAgentError(error)}]`,
-      truncated: true,
     };
   }
 }
@@ -131,9 +111,8 @@ function browserTimestamp(...values: (number | undefined)[]): number {
   return values.find((value) => typeof value === 'number' && Number.isFinite(value)) ?? 0;
 }
 
-/** Presentation-only grouping; keep the public list tool's ordering unchanged. */
 function listBrowserAgents(manager: AgentManager, scopeId: string) {
-  const infos = manager.listAgentInfos(undefined, scopeId);
+  const infos = manager.listAgentInfos(scopeId);
   const active = infos.filter(
     (info) => info.status === 'pending_init' || info.status === 'running',
   );
@@ -178,36 +157,44 @@ export default async function index_(pi: ExtensionAPI) {
   let widgetContext: any;
   // Pi exposes cancellation events, but no persistent interrupted-state query.
   let parentInterrupted = false;
-  let pendingActivity: InputActivity | undefined;
+  let pendingActivities: PendingActivity[] = [];
+  let activityContext = 0;
+  let inputsAwaitingMessage = 0;
+  let messagesSinceContext = 0;
+  let startingMessageCount = 0;
   const inputWaiters = new Set<{
-    resolve: (outcome: InputWaitOutcome) => void;
+    resolve: (outcome: InputActivity) => void;
     cancel: (reason: unknown) => void;
   }>();
 
-  const recordInputActivity = (activity: InputActivity) => {
-    if (!inputWaiters.size) {
-      pendingActivity = activity;
-      return;
-    }
-    // One activity wakes every current wait; it is not replayed to the next wait.
-    for (const waiter of inputWaiters) waiter.resolve(activity);
+  const recordInputActivity = (activity: PendingActivity) => {
+    pendingActivities.push(activity);
+    if (!inputWaiters.size) return;
+    // One activity wakes every current wait; it is not replayed within this context.
+    activity.usedInContext = activityContext;
+    for (const waiter of inputWaiters) waiter.resolve(activity.kind);
   };
 
-  const waitForInput = (timeoutMs: number, signal?: AbortSignal): Promise<InputWaitOutcome> => {
+  const waitForInput = (ctx: ExtensionContext, signal?: AbortSignal): Promise<InputActivity> => {
     signal?.throwIfAborted();
-    if (pendingActivity !== undefined) {
-      const activity = pendingActivity;
-      pendingActivity = undefined;
-      return Promise.resolve(activity);
+    const activity = pendingActivities.findLast(
+      (activity) =>
+        activity.usedInContext === undefined ||
+        (activity.usedInContext !== activityContext &&
+          (activity.kind === 'MailboxActivity' || ctx.hasPendingMessages())),
+    );
+    if (activity) {
+      // Coalesce the current batch, but keep messages that Pi still has to deliver.
+      for (const pending of pendingActivities) pending.usedInContext = activityContext;
+      return Promise.resolve(activity.kind);
     }
     return new Promise((resolve, reject) => {
       const cleanup = () => {
-        clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
         inputWaiters.delete(waiter);
       };
       const waiter = {
-        resolve(outcome: InputWaitOutcome) {
+        resolve(outcome: InputActivity) {
           cleanup();
           resolve(outcome);
         },
@@ -217,14 +204,14 @@ export default async function index_(pi: ExtensionAPI) {
         },
       };
       const onAbort = () => waiter.cancel(signal?.reason);
-      const timer = setTimeout(() => waiter.resolve('TimedOut'), timeoutMs);
       inputWaiters.add(waiter);
       signal?.addEventListener('abort', onAbort, { once: true });
     });
   };
 
   const clearInputActivity = () => {
-    pendingActivity = undefined;
+    pendingActivities.length = 0;
+    inputsAwaitingMessage = messagesSinceContext = startingMessageCount = 0;
     for (const waiter of inputWaiters)
       waiter.cancel(new DOMException('Session lifecycle changed.', 'AbortError'));
   };
@@ -309,6 +296,7 @@ export default async function index_(pi: ExtensionAPI) {
   const deliverCompletion = (event: AgentCompletionEvent) => {
     if (!isCurrentSession(event.parentSessionId)) return;
     const waiting = inputWaiters.size > 0;
+    const notificationId = randomUUID();
     const payload = JSON.stringify(
       {
         agent_name: event.taskName,
@@ -320,7 +308,7 @@ export default async function index_(pi: ExtensionAPI) {
       null,
       2,
     );
-    const bounded = boundedText(payload, DEFAULT_MAX_BYTES - 1024, DEFAULT_MAX_LINES - 4);
+    const bounded = boundedText(payload);
     pi.sendMessage(
       {
         customType: completionMessageType,
@@ -329,6 +317,7 @@ export default async function index_(pi: ExtensionAPI) {
         details: {
           agent_name: event.taskName,
           status: event.status,
+          notificationId,
           ...(bounded.fullOutputPath ? { fullOutputPath: bounded.fullOutputPath } : {}),
         },
       },
@@ -341,7 +330,7 @@ export default async function index_(pi: ExtensionAPI) {
           (!waiting || activeContext.isIdle()),
       },
     );
-    recordInputActivity('MailboxActivity');
+    recordInputActivity({ kind: 'MailboxActivity', notificationId });
   };
 
   const reportError = (error: unknown, ctx = activeContext) => {
@@ -432,7 +421,7 @@ export default async function index_(pi: ExtensionAPI) {
     name: 'spawn_agent',
     label: 'Spawn Agent',
     get description() {
-      return `Spawn a subagent for a well-scoped task. It shares your working directory, not your conversation. Returns on task acceptance; results and errors arrive automatically as notifications. Continue independent work. When blocked on a result, use wait_agent instead of polling list_agents.
+      return `Spawn a subagent for a well-scoped task. It shares your working directory, not your conversation. Returns on task acceptance; results and errors arrive automatically as notifications. Continue independent work. Use wait_agent only when blocked on a subagent result.
 
 Agent templates:
 ${getAgentDefinitionsDescription()}`;
@@ -562,12 +551,42 @@ ${getAgentDefinitionsDescription()}`;
   };
 
   pi.on('input', () => {
-    recordInputActivity('Steered');
+    // The input hook precedes the host's queueing and can run while input is still in preflight.
+    inputsAwaitingMessage++;
+    recordInputActivity({ kind: 'Steered' });
   });
 
-  pi.on('context', () => {
-    // Earlier activity is now observed, even when providers omit payload callbacks.
-    pendingActivity = undefined;
+  pi.on('before_agent_start', () => {
+    startingMessageCount = 1;
+  });
+
+  pi.on('message_end', ({ message }) => {
+    if (message.role === 'user' || message.role === 'custom') messagesSinceContext++;
+    if (message.role === 'user' && inputsAwaitingMessage > 0) inputsAwaitingMessage--;
+  });
+
+  pi.on('context', ({ messages }, ctx) => {
+    activityContext++;
+    // User and extension steers share Pi's queue. The run's starting message does not drain it.
+    const steeringAdvanced = messagesSinceContext > startingMessageCount;
+    messagesSinceContext = startingMessageCount = 0;
+    if (!pendingActivities.length) return;
+    const deliveredNotices = new Set<string>();
+    for (const message of messages) {
+      if (message.role !== 'custom' || message.customType !== completionMessageType) continue;
+      const id = (message.details as { notificationId?: string } | undefined)?.notificationId;
+      if (id) deliveredNotices.add(id);
+    }
+    const inputDelivered = inputsAwaitingMessage === 0 && !ctx.hasPendingMessages();
+    const mailboxAdvanced = steeringAdvanced || pendingActivities.some(
+      (activity) => activity.kind === 'MailboxActivity' && deliveredNotices.has(activity.notificationId),
+    );
+    pendingActivities = pendingActivities.filter((activity) => {
+      if (activity.kind === 'Steered') return !inputDelivered;
+      if (deliveredNotices.has(activity.notificationId)) return false;
+      // Retry a used hint only if Pi advanced its queue. A queue clear sends no notification.
+      return activity.usedInContext === undefined || mailboxAdvanced;
+    });
   });
 
   pi.on('agent_start', (_event, ctx) => {
@@ -585,9 +604,18 @@ ${getAgentDefinitionsDescription()}`;
     );
   });
 
-  pi.on('agent_settled', (event) => {
-    // A run may be aborted between low-level turns, when no turn signal exists.
-    if (event.aborted) parentInterrupted = true;
+  pi.on('agent_settled', (event, ctx) => {
+    if (event.aborted) {
+      parentInterrupted = true;
+      // Pi's interactive abort clears the steering queue; RPC and SDK aborts can preserve it.
+      if (ctx.mode === 'tui')
+        pendingActivities = pendingActivities.filter((activity) => activity.kind === 'Steered');
+    }
+    if (!ctx.hasPendingMessages()) {
+      // Handled input need not produce a user message; don't count it in a new run.
+      pendingActivities = pendingActivities.filter((activity) => activity.kind !== 'Steered');
+      inputsAwaitingMessage = 0;
+    }
   });
 
   pi.on('session_start', async (_event: any, ctx: any) => {
@@ -609,9 +637,8 @@ ${getAgentDefinitionsDescription()}`;
     const manager = ensureManager(ctx);
     await manager.ready();
     if (activeContext !== ctx) return;
-    // One scoped metadata read seeds external-host summaries too; no presentation
-    // fields are added to list_agents and the 200ms sampler never rereads storage.
-    for (const info of manager.listAgentInfos(undefined, parentSessionId(ctx))) {
+    // Seed external-host summaries once so periodic sampling never rereads storage.
+    for (const info of manager.listAgentInfos(parentSessionId(ctx))) {
       agentStatuses.set(info.taskName, info.status);
       const color = resolveAgentColor(info.color);
       if (color) agentColors.set(info.taskName, color);
@@ -646,89 +673,16 @@ ${getAgentDefinitionsDescription()}`;
     name: 'wait_agent',
     label: 'Wait Agent',
     description:
-      'Wait for any subagent completion or error notification, new parent input, or timeout. Returns only {message, timed_out}; notifications and input arrive separately. A wake-up does not mean all agents finished. Prefer waits of minutes; wait again only if still blocked.',
-    parameters: Type.Object(
-      {
-        timeout_ms: Type.Optional(
-          Type.Union([Type.Integer(), Type.Null()], {
-            description: `Milliseconds. Omitted or null: ${DEFAULT_WAIT_TIMEOUT_MS}. Values below ${MIN_WAIT_TIMEOUT_MS} are raised to the minimum; above ${MAX_WAIT_TIMEOUT_MS} are rejected.`,
-          }),
-        ),
-      },
-      { additionalProperties: false },
-    ),
+      'Wait for any subagent completion or error notification or new parent input. Returns {message, active_agents}. Notifications and input arrive separately. Use only when blocked.',
+    parameters: Type.Object({}, { additionalProperties: false }),
     outputSchema: Type.Object(
       {
         message: Type.String(),
-        timed_out: Type.Boolean(),
-      },
-      { additionalProperties: false },
-    ),
-    prepareArguments(args: any) {
-      const timeoutMs = args?.timeout_ms;
-      if (timeoutMs !== undefined && timeoutMs !== null && !Number.isInteger(timeoutMs))
-        throw new Error('timeout_ms must be an integer or null');
-      return args;
-    },
-    async execute(_id: string, params: any, signal: AbortSignal | undefined) {
-      const requested = params.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS;
-      if (!Number.isInteger(requested)) throw new Error('timeout_ms must be an integer or null');
-      if (requested > MAX_WAIT_TIMEOUT_MS)
-        throw new Error(`timeout_ms must be at most ${MAX_WAIT_TIMEOUT_MS}`);
-      const effective = Math.max(MIN_WAIT_TIMEOUT_MS, requested);
-      const outcome = await waitForInput(effective, signal);
-      let message =
-        outcome === 'MailboxActivity'
-          ? 'Wait completed.'
-          : outcome === 'Steered'
-            ? 'Wait interrupted by new input.'
-            : 'Wait timed out.';
-      if (requested < effective)
-        message += `\n\nRequested timeout of ${requested}ms was clamped to the minimum of ${effective}ms.`;
-      const data = { message, timed_out: outcome === 'TimedOut' };
-      return {
-        ...textResult(JSON.stringify(data), data),
-        structuredContent: data,
-      };
-    },
-    renderCall(args: any, theme: Theme) {
-      return new Text(
-        theme.fg('toolTitle', theme.bold('wait_agent ')) +
-          theme.fg('accent', `${args.timeout_ms ?? DEFAULT_WAIT_TIMEOUT_MS}ms`),
-        0,
-        0,
-      );
-    },
-    renderResult(result: any, _options: any, theme: Theme, context: ToolRenderContext) {
-      if (context.isError) return new Text(theme.fg('error', '✗ wait failed'), 0, 0);
-      return new Text(theme.fg('success', result.details?.message || 'done'), 0, 0);
-    },
-  });
-
-  pi.registerTool({
-    name: 'list_agents',
-    label: 'List Agents',
-    description:
-      'Take a non-blocking snapshot of resident subagents in this session to check status or re-read a result. Do not poll for completion; use wait_agent when blocked.',
-    parameters: Type.Object(
-      {
-        path_prefix: Type.Optional(
-          Type.String({
-            pattern: TASK_PATH_PATTERN,
-            description:
-              'Match this task path and its descendants (e.g. review matches review/parser-1). Omit to list all resident agents.',
-          }),
-        ),
-      },
-      { additionalProperties: false },
-    ),
-    outputSchema: Type.Object(
-      {
-        agents: Type.Array(
+        active_agents: Type.Array(
           Type.Object(
             {
               agent_name: Type.String(),
-              agent_status: agentStatusSchema,
+              agent_status: Type.Union([Type.Literal('pending_init'), Type.Literal('running')]),
             },
             { additionalProperties: false },
           ),
@@ -736,40 +690,34 @@ ${getAgentDefinitionsDescription()}`;
       },
       { additionalProperties: false },
     ),
-    prepareArguments(args: any) {
-      const prefix = args?.path_prefix;
-      if (prefix !== undefined && typeof prefix !== 'string')
-        throw new Error('path_prefix must be a string');
-      return args;
-    },
-    async execute(
-      _id: string,
-      params: any,
-      _signal: AbortSignal | undefined,
-      _onUpdate: any,
-      ctx: any,
-    ) {
-      const listed = ensureManager(ctx).listAgents(params.path_prefix, parentSessionId(ctx));
-      const isActive = (agent: (typeof listed)[number]) =>
-        agent.agent_status === 'pending_init' || agent.agent_status === 'running';
-      const agents = [...listed.filter(isActive), ...listed.filter((agent) => !isActive(agent))];
-      const result = { agents };
-      const { text, ...preview } = boundedText(JSON.stringify(result, null, 2));
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      const prototype = params == null ? undefined : Object.getPrototypeOf(params);
+      if ((prototype !== Object.prototype && prototype !== null) || Object.keys(params).length)
+        throw new Error('wait_agent takes no arguments; call wait_agent({}).');
+      const parentId = parentSessionId(ctx);
+      // A nested caller can pass its own signal; the parent must still be able to stop the wait.
+      const parentSignal = ctx.signal;
+      const waitSignal =
+        signal && parentSignal && signal !== parentSignal
+          ? AbortSignal.any([signal, parentSignal])
+          : signal ?? parentSignal;
+      const outcome = await waitForInput(ctx, waitSignal);
+      waitSignal?.throwIfAborted();
+      const message =
+        outcome === 'MailboxActivity' ? 'Wait completed.' : 'Wait interrupted by new input.';
+      const active_agents = manager?.getActiveAgents(parentId) ?? [];
+      const data = { message, active_agents };
       return {
-        ...textResult(text, { agentCount: agents.length, ...preview }),
-        structuredContent: result,
+        ...textResult(JSON.stringify(data), data),
+        structuredContent: data,
       };
     },
-    renderCall(_args: any, theme: Theme) {
-      return new Text(theme.fg('toolTitle', theme.bold('list_agents')), 0, 0);
+    renderCall(_args, theme) {
+      return new Text(theme.fg('toolTitle', theme.bold('wait_agent')), 0, 0);
     },
-    renderResult(result, { expanded }, theme, context) {
-      if (context.isError) return new Text(theme.fg('error', '✗ list failed'), 0, 0);
-      const count = result.details?.agentCount;
-      if (!expanded && typeof count === 'number')
-        return new Text(theme.fg('success', `✓ ${count} agents`), 0, 0);
-      const text = result.content.flatMap((part) => (part.type === 'text' ? [part.text] : []));
-      return new Text(text.join('\n'), 0, 0);
+    renderResult(result: any, _options: any, theme: Theme, context: ToolRenderContext) {
+      if (context.isError) return new Text(theme.fg('error', '✗ wait failed'), 0, 0);
+      return new Text(theme.fg('success', result.details?.message || 'done'), 0, 0);
     },
   });
 

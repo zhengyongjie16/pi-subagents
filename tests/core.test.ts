@@ -1028,7 +1028,7 @@ describe('run storage', () => {
     try {
       await manager.ready();
       expect(getAgent('legacy', parentSessionId)).toBeNull();
-      expect(manager.listAgentInfos(undefined, parentSessionId)).toEqual([]);
+      expect(manager.listAgentInfos(parentSessionId)).toEqual([]);
       expect(fs.readFileSync(infoFile, 'utf8')).toBe(saved);
     } finally {
       await manager.shutdown();
@@ -1061,7 +1061,7 @@ describe('run storage', () => {
     const manager = new AgentManager();
     try {
       await manager.ready();
-      expect(manager.listAgentInfos(undefined, parentSessionId)).toEqual([]);
+      expect(manager.listAgentInfos(parentSessionId)).toEqual([]);
       for (const { infoFile, saved } of histories) {
         expect(readInfoFile(infoFile)).toBeUndefined();
         expect(fs.readFileSync(infoFile, 'utf8')).toBe(saved);
@@ -1127,7 +1127,7 @@ describe('run storage', () => {
     const manager = new AgentManager();
     try {
       expect(
-        manager.listAgentInfos(undefined, parentSessionId).map((agent) => agent.taskName),
+        manager.listAgentInfos(parentSessionId).map((agent) => agent.taskName),
       ).toEqual(['newer', 'older']);
     } finally {
       await manager.shutdown();
@@ -1504,7 +1504,7 @@ describe('task names', () => {
       );
       expect(getAgent(input, parent)?.id).toBe(info.id);
       expect(manager.getWidgetSnapshot(parent)[0].taskName).toBe(taskName);
-      expect(manager.listAgents(undefined, parent)).toEqual([
+      expect(manager.getActiveAgents(parent)).toEqual([
         { agent_name: taskName, agent_status: 'running' },
       ]);
       await waitUntil(() => fixture.instances[0].activeStreams === 1);
@@ -1549,8 +1549,8 @@ describe('task names', () => {
         'task_name must use',
       );
       await expect(manager.interruptAgent(parent, taskName)).rejects.toThrow('task_name must use');
-      expect(manager.listAgentInfos(undefined, parent)).toEqual([]);
-      expect(manager.listAgents(undefined, parent)).toEqual([]);
+      expect(manager.listAgentInfos(parent)).toEqual([]);
+      expect(manager['live'].size).toBe(0);
       expect(fixture.instances).toEqual([]);
     } finally {
       await manager.shutdown();
@@ -1558,8 +1558,8 @@ describe('task names', () => {
   });
 });
 
-describe('resident agent lists', () => {
-  test('includes startup and closing sessions until real cleanup deletes the resident', async () => {
+describe('resident sessions and disk history', () => {
+  test('keeps startup and closing sessions resident until cleanup releases them', async () => {
     const startup = Promise.withResolvers<void>();
     const shutdown = Promise.withResolvers<void>();
     fixture.startupGate = startup.promise;
@@ -1569,7 +1569,7 @@ describe('resident agent lists', () => {
       | {
           resident: boolean;
           hasSession: boolean;
-          agents: ReturnType<InstanceType<typeof AgentManager>['listAgents']>;
+          active: ReturnType<InstanceType<typeof AgentManager>['getActiveAgents']>;
         }
       | undefined;
     const manager = new AgentManager({
@@ -1581,7 +1581,7 @@ describe('resident agent lists', () => {
         initialState = {
           resident: live !== undefined,
           hasSession: live?.session !== undefined,
-          agents: manager.listAgents(undefined, parent),
+          active: manager.getActiveAgents(parent),
         };
       },
     });
@@ -1592,30 +1592,32 @@ describe('resident agent lists', () => {
       expect(initialState).toEqual({
         resident: true,
         hasSession: false,
-        agents: [{ agent_name: 'worker', agent_status: 'pending_init' }],
+        active: [{ agent_name: 'worker', agent_status: 'pending_init' }],
       });
       const info = manager.getAgentInfo('worker', parent);
-      expect(manager.listAgents(undefined, parent)).toEqual([
+      expect(manager.getActiveAgents(parent)).toEqual([
         { agent_name: 'worker', agent_status: 'pending_init' },
       ]);
       startup.resolve();
       await spawning;
-      expect(manager.listAgents(undefined, parent)).toEqual([
+      expect(manager.getActiveAgents(parent)).toEqual([
         { agent_name: 'worker', agent_status: 'running' },
       ]);
+      const resident = manager['live'].get(info.id)!;
+      const session = resident.session;
+      expect(session).toBeDefined();
       stopping = manager.shutdown();
       await waitUntil(() => fixture.instances[0].shutdowns === 1);
-      expect(manager['live'].get(info.id)?.closing).toBe(true);
-      for (let read = 0; read < 3; read++)
-        expect(manager.listAgents(undefined, parent)).toEqual([
-          { agent_name: 'worker', agent_status: 'interrupted' },
-        ]);
+      expect(manager['live'].get(info.id)).toBe(resident);
+      expect(resident.session).toBe(session);
+      expect(resident.closing).toBe(true);
+      expect(resident.info.status).toBe('interrupted');
+      expect(manager.getActiveAgents(parent)).toEqual([]);
       shutdown.resolve();
       await stopping;
       await released(manager, info);
-      expect(manager.listAgents(undefined, parent)).toEqual([]);
-      expect(manager.listAgentInfos(undefined, parent).map((entry) => entry.taskName)).toEqual([
-        'worker',
+      expect(manager.listAgentInfos(parent)).toEqual([
+        expect.objectContaining({ id: info.id, taskName: 'worker', status: 'interrupted' }),
       ]);
     } finally {
       startup.resolve();
@@ -1626,15 +1628,16 @@ describe('resident agent lists', () => {
     }
   });
 
-  test('reads residents without disk I/O, native initialization or LRU changes', async () => {
-    writeConfig({ maxAgents: 2 });
-    const parent = 'resident-readonly-' + randomUUID();
+  test('reads active snapshots without disk I/O, native initialization or LRU changes', async () => {
+    writeConfig({ maxAgents: 3 });
+    const parent = 'active-readonly-' + randomUUID();
     const manager = new AgentManager();
     try {
       for (const task of ['old', 'new']) {
         await manager.spawnAgent(spawnParams(parent, task, 'finished ' + task));
         await settled(manager, manager.getAgentInfo(task, parent));
       }
+      await manager.spawnAgent(spawnParams(parent, 'active', 'hold active'));
       const old = manager.getAgentInfo('old', parent);
       const residents = [...manager['live'].values()];
       const recency = residents.map((live) => live.lastUsedAt);
@@ -1647,40 +1650,36 @@ describe('resident agent lists', () => {
       const history = spyOn(manager, 'listAgentInfos');
       try {
         for (let read = 0; read < 5; read++) {
-          expect(manager.listAgents('old', parent)).toEqual([
-            { agent_name: 'old', agent_status: { completed: 'response:finished old' } },
+          expect(manager.getActiveAgents(parent)).toEqual([
+            { agent_name: 'active', agent_status: 'running' },
           ]);
-          expect(manager.listAgents(undefined, parent)).toHaveLength(2);
-          expect(manager.listAgents(undefined, 'other-parent')).toEqual([]);
+          expect(manager.getActiveAgents('other-parent')).toEqual([]);
         }
         for (const operation of [reads, scans, exists, stats, writes, history])
           expect(operation).not.toHaveBeenCalled();
         expect([...manager['live'].values()]).toEqual(residents);
         expect(residents.map((live) => live.lastUsedAt)).toEqual(recency);
         expect(residents.map((live) => live.info)).toEqual(infos);
-        expect(fixture.instances).toHaveLength(2);
+        expect(fixture.instances).toHaveLength(3);
       } finally {
         for (const operation of [reads, scans, exists, stats, writes, history])
           operation.mockRestore();
       }
       await manager.spawnAgent(spawnParams(parent, 'replacement', 'hold replacement'));
       await released(manager, old);
-      expect(
-        manager
-          .listAgents(undefined, parent)
-          .map((entry) => entry.agent_name)
-          .sort(),
-      ).toEqual(['new', 'replacement']);
-      expect(manager.listAgentInfos(undefined, parent)).toHaveLength(3);
+      expect(new Set([...manager['live'].values()].map(({ info }) => info.taskName))).toEqual(
+        new Set(['active', 'new', 'replacement']),
+      );
+      expect(manager.listAgentInfos(parent)).toHaveLength(4);
       expect(fixture.instances[0].shutdowns).toBe(1);
     } finally {
       await manager.shutdown();
     }
   });
 
-  test('retains every hot terminal state while excluding cold history, other managers and parent scopes', async () => {
-    writeConfig({ maxAgents: 6 });
-    const parent = 'resident-list-' + randomUUID();
+  test('retains hot terminal state and keeps cold disk history separate from parent-scoped active snapshots', async () => {
+    writeConfig({ maxAgents: 5 });
+    const parent = 'resident-history-' + randomUUID();
     const foreign = 'resident-foreign-' + randomUUID();
     const manager = new AgentManager();
     let observer: InstanceType<typeof AgentManager> | undefined;
@@ -1688,200 +1687,108 @@ describe('resident agent lists', () => {
       await manager.spawnAgent(spawnParams(parent, 'review/cold', 'cold history'));
       const cold = manager.getAgentInfo('review/cold', parent);
       await coldDispose(manager, cold);
-      expect(manager.listAgents(undefined, parent)).toEqual([]);
-      for (const [task, message, status] of [
-        ['review/done', 'large response', 'completed'],
-        ['review/failed', 'fail request', 'errored'],
-        ['review/stopped', 'hold until interrupted', 'interrupted'],
-      ] as const) {
+      expect(manager['live'].has(cold.id)).toBe(false);
+      const terminalRuns = [
+        [
+          'review/done',
+          'large response',
+          { status: 'completed', finalResponse: 'x'.repeat(60 * 1024) },
+        ],
+        ['review/failed', 'fail request', { status: 'errored', error: 'fixture failure' }],
+        ['review/stopped', 'hold until interrupted', { status: 'interrupted' }],
+      ] as const;
+      for (const [task, message, result] of terminalRuns) {
         await manager.spawnAgent(spawnParams(parent, task, message));
         const info = manager.getAgentInfo(task, parent);
-        if (status === 'interrupted') await manager.interruptAgent(parent, task);
+        if (result.status === 'interrupted') await manager.interruptAgent(parent, task);
         await settled(manager, info);
-        expect(manager['live'].get(info.id)?.info.status).toBe(status);
       }
       await manager.spawnAgent(spawnParams(parent, 'review/api', 'hold local'));
-      await manager.spawnAgent(spawnParams(parent, 'review2', 'hold literal prefix'));
       await manager.spawnAgent(spawnParams(foreign, 'review/api', 'hold foreign'));
-      const entries = manager.listAgents(undefined, parent);
-      expect([...entries].sort((a, b) => a.agent_name.localeCompare(b.agent_name))).toEqual([
-        { agent_name: 'review/api', agent_status: 'running' },
-        { agent_name: 'review/done', agent_status: { completed: 'x'.repeat(60 * 1024) } },
-        { agent_name: 'review/failed', agent_status: { errored: 'fixture failure' } },
-        { agent_name: 'review/stopped', agent_status: 'interrupted' },
-        { agent_name: 'review2', agent_status: 'running' },
-      ]);
-      expect(manager.listAgents('review', parent)).toEqual(
-        entries.filter((entry) => entry.agent_name.startsWith('review/')),
-      );
-      expect(manager.listAgents(undefined, foreign)).toEqual([
+      const residentInfos = [...manager['live'].values()].map(({ info }) => info);
+      for (const [taskName, , result] of terminalRuns) {
+        const info = residentInfos.find(
+          (agent) => agent.parentSessionId === parent && agent.taskName === taskName,
+        );
+        expect(info).toMatchObject(result);
+      }
+      expect(manager.getActiveAgents(parent)).toEqual([
         { agent_name: 'review/api', agent_status: 'running' },
       ]);
-      expect(manager.listAgents(undefined, 'unrelated-parent')).toEqual([]);
-      const history = manager.listAgentInfos(undefined, parent);
-      expect(history).toHaveLength(6);
-      expect(history.map((info) => info.taskName)).toContain('review/cold');
+      expect(manager.getActiveAgents(foreign)).toEqual([
+        { agent_name: 'review/api', agent_status: 'running' },
+      ]);
+      expect(manager.getActiveAgents('unrelated-parent')).toEqual([]);
+      const history = manager.listAgentInfos(parent);
+      expect(history).toHaveLength(5);
+      expect(history.map((info) => info.id)).toContain(cold.id);
       expect(history.every((info) => info.parentSessionId === parent)).toBe(true);
-      expect(manager.listAgentInfos('review', parent)).toHaveLength(5);
       observer = new AgentManager();
       await observer.ready();
-      expect(observer.listAgents(undefined, parent)).toEqual([]);
-      expect(observer.listAgents(undefined, foreign)).toEqual([]);
-      expect(observer.listAgentInfos(undefined, parent)).toEqual(history);
-      entries[0].agent_name = 'not-an-agent';
-      expect(
-        manager.listAgents(undefined, parent).some((entry) => entry.agent_name === 'not-an-agent'),
-      ).toBe(false);
+      expect(observer.listAgentInfos(parent)).toEqual(history);
+      expect(observer.getActiveAgents(parent)).toStrictEqual([]);
+      expect(observer.getActiveAgents(foreign)).toStrictEqual([]);
     } finally {
       await observer?.shutdown();
       await manager.shutdown();
     }
   });
-
-  test('sorts residents by creation descending and UUID ties, not activity, status or insertion order', async () => {
-    const parent = 'resident-sort-' + randomUUID();
-    const manager = new AgentManager();
-    try {
-      for (const [task, message] of [
-        ['old', 'hold old active'],
-        ['newer', 'finished'],
-        ['tie-a', 'fail request'],
-        ['tie-b', 'hold interrupted'],
-      ]) {
-        await manager.spawnAgent(spawnParams(parent, task, message));
-        const info = manager.getAgentInfo(task, parent);
-        if (task === 'tie-b') await manager.interruptAgent(parent, task);
-        if (task !== 'old') await settled(manager, info);
-      }
-      const infos = ['old', 'newer', 'tie-a', 'tie-b'].map(
-        (task) => manager['live'].get(manager.getAgentInfo(task, parent).id)!.info,
-      );
-      for (let index = 0; index < infos.length; index++) {
-        infos[index].createdAt = [10, 100, 50, 50][index];
-        infos[index].updatedAt = infos[index].lastActivity = 1000 - index;
-      }
-      const ties = [infos[2], infos[3]].sort((a, b) => a.id.localeCompare(b.id));
-      expect(manager.listAgents(undefined, parent).map((entry) => entry.agent_name)).toEqual([
-        'newer',
-        ...ties.map((info) => info.taskName),
-        'old',
-      ]);
-      expect([...manager['live'].keys()]).toEqual(infos.map((info) => info.id));
-    } finally {
-      await manager.shutdown();
-    }
-  });
 });
 
-describe('strict list path prefixes', () => {
-  test('rejects malformed prefixes before reading empty resident or history lists', async () => {
+describe('active agent snapshots', () => {
+  test('getActiveAgents returns fresh parent-scoped summaries in insertion order', async () => {
+    const parent = 'active-snapshot-' + randomUUID();
+    const foreign = 'active-foreign-' + randomUUID();
+    const startup = Promise.withResolvers<void>();
+    const response = Promise.withResolvers<void>();
+    fixture.responseGate = response.promise;
     const manager = new AgentManager();
-    await manager.ready();
-    const parent = 'invalid-list-prefix-' + randomUUID();
-    const reads = spyOn(fs, 'readFileSync');
-    const scans = spyOn(fs, 'readdirSync');
+    let starting: Promise<unknown> | undefined;
     try {
-      for (const prefix of [
-        '',
-        ' ',
-        '\t',
-        '\n',
-        '/',
-        '/review',
-        '//review',
-        'review/',
-        'review//',
-        'review//auth',
-        ' review',
-        'review ',
-        ' review ',
-        'review\n',
-        'review\r',
-        'review\r\n',
-        'review\t',
-        'review auth',
-        'review/ auth',
-        'review/auth ',
-        'review\\auth',
-        '.',
-        '..',
-        'review/./auth',
-        'review/../auth',
-        'review.auth',
-        'review/*',
-        'review?',
-        'review#auth',
-        'review:auth',
-        'review%2fauth',
-        '审查',
-        'review/\u0000auth',
-        'review\u2028',
-        'review\u2029',
-      ]) {
-        expect(() => manager.listAgents(prefix, parent)).toThrow('path_prefix');
-        expect(() => manager.listAgentInfos(prefix, parent)).toThrow('path_prefix');
-      }
-      for (const prefix of [null, 123, true, false, [], ['review'], {}]) {
-        expect(() => manager.listAgents(prefix as never, parent)).toThrow('path_prefix');
-        expect(() => manager.listAgentInfos(prefix as never, parent)).toThrow('path_prefix');
-      }
-      expect(reads).not.toHaveBeenCalled();
-      expect(scans).not.toHaveBeenCalled();
-    } finally {
-      reads.mockRestore();
-      scans.mockRestore();
-      await manager.shutdown();
-    }
-  });
+      await manager.spawnAgent(spawnParams(parent, 'failed', 'fail request'));
+      const failed = manager.getAgentInfo('failed', parent);
+      await settled(manager, failed);
+      expect(manager['live'].get(failed.id)?.info.status).toBe('errored');
+      await manager.spawnAgent(spawnParams(parent, 'z-first', 'hold first'));
+      await manager.spawnAgent(spawnParams(foreign, 'other', 'hold foreign'));
 
-  test('matches exact paths and descendants without matching sibling name prefixes', async () => {
-    const tasks = [
-      'review',
-      'review/auth',
-      'review/auth/session',
-      'review/auth2',
-      'review2',
-      'reviewer',
-      'Review_1-A',
-      'Review_1-A/part',
-      'Review_1-A2',
-    ];
-    writeConfig({ maxAgents: tasks.length });
-    const parent = 'list-path-boundaries-' + randomUUID();
-    const manager = new AgentManager();
-    try {
-      for (const task of tasks) {
-        await manager.spawnAgent(spawnParams(parent, task, 'finished ' + task));
-        await settled(manager, manager.getAgentInfo(task, parent));
-      }
-      const lists = [
-        (prefix?: string) =>
-          manager
-            .listAgents(prefix, parent)
-            .map((entry) => entry.agent_name)
-            .sort(),
-        (prefix?: string) =>
-          manager
-            .listAgentInfos(prefix, parent)
-            .map((info) => info.taskName)
-            .sort(),
+      fixture.startupGate = startup.promise;
+      const index = fixture.instances.length;
+      starting = manager.spawnAgent(spawnParams(parent, 'a-second', 'hold second'));
+      await waitUntil(() => fixture.instances[index]?.events.includes('session_start') ?? false);
+      expect(manager.getActiveAgents(parent)).toStrictEqual([
+        { agent_name: 'z-first', agent_status: 'running' },
+        { agent_name: 'a-second', agent_status: 'pending_init' },
+      ]);
+      expect(manager.getActiveAgents(foreign)).toStrictEqual([
+        { agent_name: 'other', agent_status: 'running' },
+      ]);
+
+      startup.resolve();
+      await starting;
+      const running = [
+        { agent_name: 'z-first', agent_status: 'running' },
+        { agent_name: 'a-second', agent_status: 'running' },
       ];
-      for (const names of lists) {
-        expect(names()).toEqual([...tasks].sort());
-        expect(names('review')).toEqual([
-          'review',
-          'review/auth',
-          'review/auth/session',
-          'review/auth2',
-        ]);
-        expect(names('review/auth')).toEqual(['review/auth', 'review/auth/session']);
-        expect(names('review2')).toEqual(['review2']);
-        expect(names('reviewer')).toEqual(['reviewer']);
-        expect(names('Review_1-A')).toEqual(['Review_1-A', 'Review_1-A/part']);
-        expect(names('Review')).toEqual([]);
-        expect(names('missing')).toEqual([]);
-      }
+      const snapshot = manager.getActiveAgents(parent);
+      expect(snapshot).toStrictEqual(running);
+
+      const first = manager.getAgentInfo('z-first', parent);
+      await manager.interruptAgent(parent, 'z-first');
+      await settled(manager, first);
+      expect(manager['live'].get(first.id)?.info.status).toBe('interrupted');
+      expect(manager.getActiveAgents(parent)).toStrictEqual([running[1]]);
+
+      response.resolve();
+      const second = manager.getAgentInfo('a-second', parent);
+      await settled(manager, second);
+      expect(manager['live'].get(second.id)?.info.status).toBe('completed');
+      expect(manager.getActiveAgents(parent)).toStrictEqual([]);
+      expect(snapshot).toStrictEqual(running);
     } finally {
+      startup.resolve();
+      response.resolve();
+      await starting?.catch(() => {});
       await manager.shutdown();
     }
   });
@@ -1923,7 +1830,7 @@ describe('widget snapshots', () => {
         }
         expect(
           manager
-            .listAgentInfos(undefined, parent)
+            .listAgentInfos(parent)
             .map((info) => info.color)
             .sort(),
         ).toEqual(agents.map((agent) => agent.color).sort());
@@ -1969,12 +1876,8 @@ describe('widget snapshots', () => {
             });
             expect(manager.getAgentInfo(name, parent).color).toBe(color);
             expect(
-              manager.getWidgetSnapshot(parent).find((snapshot) => snapshot.taskName === name)
-                ?.color,
-            ).toBe(color);
-            expect(manager.listAgents(name, parent)).toEqual([
-              { agent_name: name, agent_status: 'running' },
-            ]);
+              manager.getWidgetSnapshot(parent).find((snapshot) => snapshot.taskName === name),
+            ).toMatchObject({ color, status: 'running' });
           }
           expect(
             readsOnResume.mock.calls.some(([file]) =>
@@ -1989,8 +1892,6 @@ describe('widget snapshots', () => {
         )!.session;
         if (mode === 'warm') expect(resumedSession).toBe(firstSession);
         else expect(resumedSession).not.toBe(firstSession);
-        for (const entry of manager.listAgents(undefined, parent))
-          expect(Object.keys(entry).sort()).toEqual(['agent_name', 'agent_status']);
       } finally {
         await manager.shutdown();
         for (const [name] of templates)
@@ -3637,13 +3538,13 @@ describe('native hot session lifecycle', () => {
         for (let index = 0; index < cap; index++)
           await manager.spawnAgent(spawnParams(parent, 'worker-' + index, 'hold work ' + index));
         await waitUntil(() => fixture.instances.every((instance) => instance.activeStreams === 1));
-        const before = manager.listAgentInfos(undefined, parent);
+        const before = manager.listAgentInfos(parent);
         const files = fs.readdirSync(path.dirname(before[0].infoFile)).sort();
         await expect(
           manager.spawnAgent(spawnParams(parent, 'overflow', 'must not run')),
         ).rejects.toThrow(/capacity|maxAgents|limit/i);
         expect(manager['live'].size).toBe(cap);
-        expect(manager.listAgentInfos(undefined, parent)).toEqual(before);
+        expect(manager.listAgentInfos(parent)).toEqual(before);
         expect(fs.readdirSync(path.dirname(before[0].infoFile)).sort()).toEqual(files);
         expect(activity.some((event) => event.taskName === 'overflow')).toBe(false);
         expect(notices).toEqual([]);
@@ -3747,7 +3648,7 @@ describe('native hot session lifecycle', () => {
           ({ error }) => error instanceof Error && /capacity|maxAgents|limit/i.test(error.message),
         ),
       ).toBe(true);
-      expect(manager.listAgentInfos(undefined, parent)).toHaveLength(2);
+      expect(manager.listAgentInfos(parent)).toHaveLength(2);
       expect(fixture.instances.every((instance) => instance.inputs.length === 0)).toBe(true);
       gate.resolve();
       await Promise.all(pending);
@@ -3799,20 +3700,12 @@ describe('native hot session lifecycle', () => {
       expect(old.closing).toBe(true);
       expect(manager['live'].size).toBe(2);
       expect(manager['live'].get(b.id)).toBe(old);
-      expect(
-        manager
-          .listAgents(undefined, parent)
-          .map((entry) => entry.agent_name)
-          .sort(),
-      ).toEqual(['a', 'b']);
+      expect(manager['live'].get(a.id)?.session).toBe(original);
       expect(fixture.instances).toHaveLength(2);
       expect(fs.existsSync(activeMarker(b.id))).toBe(true);
       expect(dispose).not.toHaveBeenCalled();
       expect(
-        manager
-          .listAgentInfos(undefined, parent)
-          .map((info) => info.taskName)
-          .sort(),
+        manager.listAgentInfos(parent).map((info) => info.taskName).sort(),
       ).toEqual(['a', 'b']);
       await manager.sendMessage(parent, 'a', 'hold while another slot closes');
       await expect(
@@ -3822,12 +3715,8 @@ describe('native hot session lifecycle', () => {
       expect(await spawning).toEqual({ task_name: 'c', nickname: null });
       expect(manager['live'].size).toBe(2);
       expect(manager['live'].has(b.id)).toBe(false);
-      expect(
-        manager
-          .listAgents(undefined, parent)
-          .map((entry) => entry.agent_name)
-          .sort(),
-      ).toEqual(['a', 'c']);
+      expect(manager['live'].get(a.id)?.session).toBe(original);
+      expect(manager['live'].has(manager.getAgentInfo('c', parent).id)).toBe(true);
       expect(dispose).toHaveBeenCalledTimes(1);
       expect(manager.getAgentInfo('b', parent)).toEqual(bFinal);
       expect(fs.readFileSync(b.sessionFile, 'utf8')).toBe(history);
@@ -3927,7 +3816,7 @@ describe('native hot session lifecycle', () => {
         const info = manager.getAgentInfo('cold', parent);
         if (prior === 'interrupted') await manager.interruptAgent(parent, 'cold');
         await coldDispose(manager, info);
-        expect(manager.listAgents(undefined, parent)).toEqual([]);
+        expect(manager['live'].has(info.id)).toBe(false);
         const before = manager.getAgentInfo('cold', parent);
         const savedInfo = fs.readFileSync(info.infoFile, 'utf8');
         const history = fs.readFileSync(info.sessionFile, 'utf8');
@@ -3945,7 +3834,7 @@ describe('native hot session lifecycle', () => {
         expect(activity).toHaveLength(activityBefore);
         expect(fixture.instances).toHaveLength(2);
         expect(manager['live'].size).toBe(1);
-        expect(manager.listAgents(undefined, parent)).toEqual([
+        expect(manager.getActiveAgents(parent)).toEqual([
           { agent_name: 'busy', agent_status: 'running' },
         ]);
         await manager.interruptAgent(parent, 'busy');
@@ -3954,9 +3843,10 @@ describe('native hot session lifecycle', () => {
         });
         await settled(manager, info);
         expect(manager.getAgentInfo('cold', parent).finalResponse).toBe('response:recovered');
-        expect(manager.listAgents(undefined, parent)).toEqual([
-          { agent_name: 'cold', agent_status: { completed: 'response:recovered' } },
-        ]);
+        expect(manager['live'].get(info.id)?.info).toMatchObject({
+          status: 'completed',
+          finalResponse: 'response:recovered',
+        });
         expect(fixture.instances).toHaveLength(3);
       } finally {
         await manager.shutdown();
@@ -3982,19 +3872,16 @@ describe('native hot session lifecycle', () => {
       await expect(manager.spawnAgent(spawnParams(parent, 'next', 'must not run'))).rejects.toThrow(
         /capacity|maxAgents|limit/i,
       );
-      expect(manager.listAgentInfos(undefined, parent).map((info) => info.taskName)).toEqual([
-        'broken',
-      ]);
-      expect(manager.listAgents(undefined, parent)).toEqual([
-        {
-          agent_name: 'broken',
-          agent_status: { errored: manager.getAgentInfo('broken', parent).error! },
-        },
-      ]);
+      expect(manager.listAgentInfos(parent).map((info) => info.taskName)).toEqual(['broken']);
+      const broken = manager.getAgentInfo('broken', parent);
+      expect(manager['live'].get(broken.id)).toMatchObject({
+        closing: true,
+        info: { status: 'errored', error: expect.stringContaining('capacity startup failure') },
+      });
       gate.resolve();
       expect((await pending).message).toContain('capacity startup failure');
-      await released(manager, manager.getAgentInfo('broken', parent));
-      expect(manager.listAgents(undefined, parent)).toEqual([]);
+      await released(manager, broken);
+      expect(manager['live'].size).toBe(0);
       fixture.onStart = undefined;
       await manager.spawnAgent(spawnParams(parent, 'next', 'hold next'));
       expect(manager['live'].size).toBe(1);
@@ -4036,15 +3923,11 @@ describe('native hot session lifecycle', () => {
       await expect(
         manager.spawnAgent(spawnParams(parent, 'another', 'must not start early')),
       ).rejects.toThrow(/capacity|maxAgents|limit/i);
-      expect(manager.listAgentInfos(undefined, parent).map((info) => info.taskName)).toEqual([
-        'old',
-      ]);
-      expect(manager.listAgents(undefined, parent)).toEqual([
-        { agent_name: 'old', agent_status: { completed: 'response:first' } },
-      ]);
+      expect(manager.listAgentInfos(parent).map((info) => info.taskName)).toEqual(['old']);
+      expect(live.info).toMatchObject({ status: 'completed', finalResponse: 'response:first' });
       gate.resolve();
       await released(manager, old);
-      expect(manager.listAgents(undefined, parent)).toEqual([]);
+      expect(manager['live'].size).toBe(0);
       timers.mockRestore();
       await manager.spawnAgent(spawnParams(parent, 'replacement', 'hold after cleanup'));
       expect(manager['live'].size).toBe(1);
@@ -4089,9 +3972,7 @@ describe('native hot session lifecycle', () => {
       expect(manager['live'].size).toBe(0);
       expect(fixture.instances).toHaveLength(1);
       expect(fixture.instances[0].shutdowns).toBe(1);
-      expect(manager.listAgentInfos(undefined, parent).map((info) => info.taskName)).toEqual([
-        'old',
-      ]);
+      expect(manager.listAgentInfos(parent).map((info) => info.taskName)).toEqual(['old']);
       await expect(
         manager.spawnAgent(spawnParams(parent, 'after', 'must not run')),
       ).rejects.toThrow(/abort|shut/i);
@@ -4908,9 +4789,10 @@ describe('SDK lifecycle and cancellation races', () => {
         await manager.spawnAgent(spawnParams(parent, 'worker', 'first'));
         const info = manager.getAgentInfo('worker', parent);
         await settled(manager, info);
-        expect(manager.listAgents(undefined, parent)).toEqual([
-          { agent_name: 'worker', agent_status: { completed: 'response:first' } },
-        ]);
+        expect(manager['live'].get(info.id)?.info).toMatchObject({
+          status: 'completed',
+          finalResponse: 'response:first',
+        });
         await manager.sendMessage(
           parent,
           'worker',
@@ -4922,9 +4804,10 @@ describe('SDK lifecycle and cancellation races', () => {
           finalResponse: null,
           messageCount: 2,
         });
-        expect(manager.listAgents(undefined, parent)).toEqual([
-          { agent_name: 'worker', agent_status: { completed: null } },
-        ]);
+        expect(manager['live'].get(info.id)?.info).toMatchObject({
+          status: 'completed',
+          finalResponse: null,
+        });
         expect(fixture.instances).toHaveLength(1);
         expect(fixture.instances[0].requests).toHaveLength(mode === 'handled input' ? 1 : 2);
         expect(manager['live'].get(info.id)!.broadcaster['status']).toBe('done');
@@ -4986,9 +4869,10 @@ describe('SDK lifecycle and cancellation races', () => {
           status: 'completed',
           finalResponse,
         });
-        expect(manager.listAgents(undefined, parent)).toEqual([
-          { agent_name: 'worker', agent_status: { completed: finalResponse } },
-        ]);
+        expect(manager['live'].get(info.id)?.info).toMatchObject({
+          status: 'completed',
+          finalResponse,
+        });
         expect(completions).toHaveLength(2);
         expect(completions[1]).toEqual({
           parentSessionId: parent,
@@ -6492,7 +6376,7 @@ describe('SDK business scope and resources', () => {
     }
   });
 
-  test('identical task names stay parent-scoped in resident lists, disk history and controls', async () => {
+  test('identical task names stay parent-scoped in active snapshots, disk history and controls', async () => {
     const parentA = 'scope-a-' + randomUUID();
     const parentB = 'scope-b-' + randomUUID();
     const manager = new AgentManager();
@@ -6505,15 +6389,16 @@ describe('SDK business scope and resources', () => {
       const b = manager.getAgentInfo('review/api', parentB);
       expect(a.id).not.toBe(b.id);
       expect(a.sessionFile).not.toBe(b.sessionFile);
-      expect(manager.listAgents('review', parentA)).toEqual([
+      expect(manager.getActiveAgents(parentA)).toEqual([
         { agent_name: 'review/api', agent_status: 'running' },
       ]);
-      expect(manager.listAgents(undefined, parentB)).toEqual([
+      expect(manager.getActiveAgents(parentB)).toEqual([
         { agent_name: 'review/api', agent_status: 'running' },
       ]);
-      expect(manager.listAgents(undefined, 'unrelated')).toEqual([]);
-      expect(manager.listAgentInfos(undefined, parentA).map((info) => info.id)).toEqual([a.id]);
-      expect(manager.listAgentInfos(undefined, parentB).map((info) => info.id)).toEqual([b.id]);
+      expect(manager.getActiveAgents('unrelated')).toEqual([]);
+      expect(manager.listAgentInfos(parentA).map((info) => info.id)).toEqual([a.id]);
+      expect(manager.listAgentInfos(parentB).map((info) => info.id)).toEqual([b.id]);
+      expect(manager.listAgentInfos('unrelated')).toEqual([]);
       await expect(
         manager.sendMessage('unrelated', 'review/api', 'must not deliver'),
       ).rejects.toThrow('Agent not found');
@@ -6532,7 +6417,7 @@ describe('SDK business scope and resources', () => {
     }
   });
 
-  test('reads are non-consuming and interruption leaves work alive in other parent sessions', async () => {
+  test('history and active snapshots are non-consuming and interruption stays parent-scoped', async () => {
     const parent = 'read-contract-' + randomUUID();
     const other = 'read-other-' + randomUUID();
     const completions: any[] = [];
@@ -6541,20 +6426,26 @@ describe('SDK business scope and resources', () => {
       await manager.spawnAgent(spawnParams(parent, 'one', 'first'));
       const info = manager.getAgentInfo('one', parent);
       await settled(manager, info);
-      const first = manager.listAgents('one', parent);
-      expect(first).toEqual([{ agent_name: 'one', agent_status: { completed: 'response:first' } }]);
-      expect(manager.listAgents('one', parent)).toEqual(first);
+      const first = manager.listAgentInfos(parent);
+      expect(first).toEqual([
+        expect.objectContaining({
+          id: info.id,
+          status: 'completed',
+          finalResponse: 'response:first',
+        }),
+      ]);
+      expect(manager.listAgentInfos(parent)).toEqual(first);
       expect(completions).toHaveLength(1);
       await manager.spawnAgent(spawnParams(parent, 'two', 'hold active'));
       await manager.spawnAgent(spawnParams(other, 'foreign', 'hold other'));
-      const running = manager.listAgents('two', parent);
+      const running = manager.getActiveAgents(parent);
       expect(running).toEqual([{ agent_name: 'two', agent_status: 'running' }]);
-      expect(manager.listAgents('two', parent)).toEqual(running);
+      expect(manager.getActiveAgents(parent)).toEqual(running);
       expect(manager.getAgentInfo('foreign', other).status).toBe('running');
+      const two = manager.getAgentInfo('two', parent);
       await manager.interruptAgent(parent, 'two');
-      expect(manager.listAgents('two', parent)).toEqual([
-        { agent_name: 'two', agent_status: 'interrupted' },
-      ]);
+      expect(manager['live'].get(two.id)?.info.status).toBe('interrupted');
+      expect(manager.getActiveAgents(parent)).toEqual([]);
       expect(manager.getAgentInfo('foreign', other).status).toBe('running');
       expect(completions).toHaveLength(1);
     } finally {
@@ -7327,13 +7218,17 @@ describe('reviewed SDK lifecycle regressions', () => {
     const errors: Error[] = [];
     const activity: AgentActivityEvent[] = [];
     const notifications: AgentCompletionEvent[] = [];
-    let residentResult: ReturnType<InstanceType<typeof AgentManager>['listAgents']> | undefined;
+    let residentResult: Pick<AgentInfo, 'status' | 'finalResponse'> | undefined;
     const manager = new AgentManager({
       onError: (error) => errors.push(error),
       onActivityChange: (event) => activity.push(event),
       onCompletion(event) {
         notifications.push(event);
-        residentResult = manager.listAgents(undefined, parent);
+        const info = [...manager['live'].values()].find(
+          ({ info }) =>
+            info.parentSessionId === event.parentSessionId && info.taskName === event.taskName,
+        )?.info;
+        if (info) residentResult = { status: info.status, finalResponse: info.finalResponse };
       },
     });
     let save: ReturnType<typeof spyOn> | undefined;
@@ -7363,11 +7258,11 @@ describe('reviewed SDK lifecycle regressions', () => {
       expect(
         errors.some((error) => error.message.includes('final status fixture save failure')),
       ).toBe(true);
-      expect(residentResult).toEqual([
-        { agent_name: 'worker', agent_status: { completed: 'response:hold final save' } },
-      ]);
-      expect(manager.getAgentInfo('worker', parent).status).toBe('running');
-      expect(manager.listAgents(undefined, parent)).toEqual([]);
+      expect(residentResult).toEqual({
+        status: 'completed',
+        finalResponse: 'response:hold final save',
+      });
+      expect(readInfoFile(info.infoFile)?.status).toBe('running');
       expect(manager['live'].size).toBe(0);
       expect(fs.existsSync(activeMarker(info.id))).toBe(false);
       expect(fixture.instances[0].shutdowns).toBe(1);

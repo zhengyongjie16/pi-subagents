@@ -72,8 +72,6 @@ const FINAL_STATUSES = new Set<AgentRuntimeStatus>(['completed', 'errored', 'int
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 export type AgentRuntimeStatus =
   'pending_init' | 'running' | 'completed' | 'errored' | 'interrupted';
-export type AgentStatus =
-  'pending_init' | 'running' | 'interrupted' | { completed: string | null } | { errored: string };
 
 export interface SubagentConfig {
   shortcut?: string;
@@ -176,9 +174,9 @@ export interface AgentWidgetSnapshot {
   readonly responsePreview?: string;
 }
 
-export type AgentListEntry = {
+type ActiveAgentListEntry = {
   agent_name: string;
-  agent_status: AgentStatus;
+  agent_status: 'pending_init' | 'running';
 };
 
 export interface SpawnAgentParams {
@@ -508,8 +506,7 @@ function scopeDir(parentSessionId: string): string {
   return path.join(getRunsDir(), parentScopeKey(parentSessionId));
 }
 
-export const TASK_PATH_PATTERN = '^[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*$';
-const taskPathRegex = new RegExp(TASK_PATH_PATTERN);
+const taskPathRegex = /^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/;
 
 function normalizeTaskName(name: string): string {
   const normalized = name.trim();
@@ -519,19 +516,6 @@ function normalizeTaskName(name: string): string {
     );
   }
   return normalized;
-}
-
-function parseTaskPrefix(prefix: string | undefined): string | undefined {
-  if (prefix !== undefined && (typeof prefix !== 'string' || !taskPathRegex.test(prefix))) {
-    throw new Error(
-      'path_prefix must be a non-empty relative task path using letters, digits, underscores, dashes, and single slash separators; whitespace and leading/trailing slashes are not allowed',
-    );
-  }
-  return prefix;
-}
-
-function matchesTaskPrefix(taskName: string, prefix: string | undefined): boolean {
-  return prefix === undefined || taskName === prefix || taskName.startsWith(`${prefix}/`);
 }
 
 export function normalizeContextUsage(value: unknown): ContextUsage | undefined {
@@ -2113,30 +2097,20 @@ export class AgentManager {
   }
 
   /** Parent-scoped disk history for the UI, including agents no longer resident. */
-  listAgentInfos(pathPrefix: string | undefined, parentSessionId: string): AgentInfo[] {
-    const prefix = parseTaskPrefix(pathPrefix);
-    return readScopeInfos(parentSessionId).filter((info) =>
-      matchesTaskPrefix(info.taskName, prefix),
-    );
+  listAgentInfos(parentSessionId: string): AgentInfo[] {
+    return readScopeInfos(parentSessionId);
   }
 
-  listAgents(pathPrefix: string | undefined, parentSessionId: string): AgentListEntry[] {
-    const prefix = parseTaskPrefix(pathPrefix);
-    const infos = [...this.live.values()]
-      .map(({ info }) => info)
-      .filter(
-        (info) =>
-          info.parentSessionId === parentSessionId && matchesTaskPrefix(info.taskName, prefix),
-      );
-    return sortInfos(infos).map((info) => ({
-      agent_name: info.taskName,
-      agent_status:
-        info.status === 'completed'
-          ? { completed: info.finalResponse ?? null }
-          : info.status === 'errored'
-            ? { errored: info.error! } // Errored metadata always has a formatted cause.
-            : info.status,
-    }));
+  getActiveAgents(parentSessionId: string): ActiveAgentListEntry[] {
+    const agents: ActiveAgentListEntry[] = [];
+    for (const { info } of this.live.values()) {
+      if (
+        info.parentSessionId === parentSessionId &&
+        (info.status === 'pending_init' || info.status === 'running')
+      )
+        agents.push({ agent_name: info.taskName, agent_status: info.status });
+    }
+    return agents;
   }
 
   getAgentInfo(target: string, parentSessionId: string): AgentInfo {

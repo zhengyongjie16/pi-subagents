@@ -54,13 +54,14 @@ An optional `shortcut` setting opens the browser directly; no shortcut is assign
 
 ## Tools
 
-| Tool              | Purpose                                                                                   |
-| ----------------- | ----------------------------------------------------------------------------------------- |
-| `spawn_agent`     | Start fresh-context background work                                                       |
-| `wait_agent`      | Wait for new input, an agent notification, or a timeout; return a message and `timed_out` |
-| `list_agents`     | List current-session resident subagents and their latest run results without waiting      |
-| `send_message`    | Steer active work or continue a saved session                                             |
-| `interrupt_agent` | Request cooperative cancellation while preserving history                                 |
+| Tool              | Purpose                                                                            |
+| ----------------- | ---------------------------------------------------------------------------------- |
+| `spawn_agent`     | Start fresh-context background work                                                |
+| `wait_agent`      | Wait for parent input or an agent notification; return a message and active agents |
+| `send_message`    | Steer active work or continue a saved session                                      |
+| `interrupt_agent` | Request cooperative cancellation while preserving history                          |
+
+Keep the `task_name` returned by `spawn_agent` for follow-up messages or interrupts. Results arrive as notifications; use `/subagents` to browse history in the TUI.
 
 ## Agent templates
 
@@ -155,11 +156,11 @@ Unavailable allowlist entries produce warnings. A selected model is validated ag
 ## Behavior and limits
 
 - **Automatic results:** the parent receives a notification with `agent_name` and `status`. A `completed` notification carries `final_response` (`null` if there is no final text); an `errored` notification carries `error`. Interrupted runs do not send a result notification. A notification starts a continuation turn when the parent is idle and has not been interrupted. During an active wait, the notification wakes the wait without starting an extra turn.
-- **Activity waits:** use `wait_agent` only when blocked, with `{}` or an optional `timeout_ms` integer/null. Omitted/null defaults to 30,000 ms; values below 10,000 ms (including zero and negatives) are raised to 10,000 ms, and values above 3,600,000 ms are rejected. Clamped waits append an explanation to the message. There are no `targets`: a wait observes parent input from every source (including extension and follow-up input), agent notifications, or timeout—not a particular child's terminal status. It returns only `{ "message": "...", "timed_out": false }`: `Wait completed.` for a notification, `Wait interrupted by new input.` for input, or `Wait timed out.` with `timed_out: true`. The input and notification still reach Pi separately; use `list_agents` for a non-blocking reread while the child is resident. The latest activity before a wait can satisfy it immediately and is consumed once; old pending activity is cleared before preparing the next model context. Canceling a wait does not stop agents. Session changes cancel waits and clear pending activity.
+- **Activity waits:** call `wait_agent({})` only when blocked. It takes no arguments and has no timeout of its own. A completion or error notification wakes it with `Wait completed.`; new parent input from any source wakes it with `Wait interrupted by new input.`, even with no active agents. Interrupting a subagent does not wake the wait. When the wait ends, it reads an in-memory snapshot of the current parent session just before returning `{ message, active_agents: [{ agent_name, agent_status }] }`. The list includes only `pending_init` and `running` agents, may be empty. Results and errors still arrive as separate notifications. Queued activity can satisfy a wait before Pi delivers it to the parent model. Repeated waits in the same context do not replay it; later contexts keep tracking activity that is still queued. Canceling a wait does not stop agents. Switching or closing the parent session cancels waits and clears pending activity.
 - **Capacity:** Within one `AgentManager`, initializing, active, idle, and closing sessions (until cleanup completes) share `maxAgents`. A spawn or cold resume at capacity reclaims the least-recently-used safely idle session and waits for cleanup before starting; without a safe candidate, it fails with a capacity error rather than queuing. Hot continuations reuse their slot. Completion does not trigger idle-only trimming.
 - **Session reuse:** completion, ordinary model errors, and interruption leave sessions reusable once pending work drains. Reclaimed sessions reopen saved history; missing history is an error. Template edits do not change existing agents' saved configuration. Reused sessions keep loaded resources; rebuilt sessions reread both prompt files and rediscover skills.
 - **Shared process:** cancellation is cooperative and does not undo completed tool actions. Child extensions run headlessly and share the host's event loop and module state; unresponsive tools or extensions can affect the parent.
-- **Output:** completion notifications and the `list_agents` text preview cap the preview body at 50 KB / 2,000 lines. The truncation notice gives the full output path under `storageDir/_outputs` or reports the write error. The complete `list_agents` result remains available in `structuredContent`.
+- **Output:** completion notifications cap the preview body at 50 KB / 2,000 lines, with space reserved for the notification wrapper. If truncated, the notice gives the full output path under `storageDir/_outputs` or reports the write error.
 
 ## License
 

@@ -483,7 +483,6 @@ describe('summary content', () => {
       'wait_agent',
       'send_message',
       'interrupt_agent',
-      'list_agents',
       'tool_search',
       'my_new_extension_tool',
       'mcp__github__search_issues',
