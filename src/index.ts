@@ -678,7 +678,7 @@ ${getAgentDefinitionsDescription()}`;
     name: 'wait_agent',
     label: 'Wait Agent',
     description:
-      'Wait for any subagent completion or error notification or new parent input. Do not run multiple wait_agent calls in parallel. Returns {message, active_agents}. Notifications and input arrive separately. Use only when blocked.',
+      'Wait for any subagent completion or error notification or new parent input. Do not run multiple wait_agent calls in parallel. Returns {message}. Notifications and input arrive separately. Use only when blocked.',
     parameters: Type.Object({}, { additionalProperties: false }),
     outputSchema: Type.Object({ message: Type.String() }, { additionalProperties: false }),
     async execute(_id, params, signal, _onUpdate, ctx) {

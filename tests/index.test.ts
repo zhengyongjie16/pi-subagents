@@ -300,7 +300,7 @@ test('keeps model-facing guidance compact without losing async contracts', () =>
     const wait = f.tools.get("wait_agent");
     assert.match(wait.description, /completion or error notification/i);
     assert.match(wait.description, /new parent input/i);
-    assert.match(wait.description, /active_agents/);
+    assert.match(wait.description, /returns \{message\}\./i);
     assert.match(wait.description, /notifications and input arrive separately/i);
     assert.ok(f.tools.get("send_message").description.includes("input acceptance, not completion"));
     const interrupt = f.tools.get("interrupt_agent");
