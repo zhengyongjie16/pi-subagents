@@ -175,7 +175,11 @@ export default async function index_(pi: ExtensionAPI) {
     for (const waiter of inputWaiters) waiter.resolve(activity.kind);
   };
 
-  const waitForInput = (ctx: ExtensionContext, signal?: AbortSignal): Promise<InputActivity> => {
+  const waitForInput = (
+    ctx: ExtensionContext,
+    parentId: string,
+    signal?: AbortSignal,
+  ): Promise<InputActivity> => {
     signal?.throwIfAborted();
     const activity = pendingActivities.findLast(
       (activity) =>
@@ -188,6 +192,7 @@ export default async function index_(pi: ExtensionAPI) {
       for (const pending of pendingActivities) pending.usedInContext = activityContext;
       return Promise.resolve(activity.kind);
     }
+    if (!manager?.getActiveAgents(parentId).length) throw new Error('No active subagents to wait for.');
     return new Promise((resolve, reject) => {
       const cleanup = () => {
         signal?.removeEventListener('abort', onAbort);
@@ -675,21 +680,7 @@ ${getAgentDefinitionsDescription()}`;
     description:
       'Wait for any subagent completion or error notification or new parent input. Do not run multiple wait_agent calls in parallel. Returns {message, active_agents}. Notifications and input arrive separately. Use only when blocked.',
     parameters: Type.Object({}, { additionalProperties: false }),
-    outputSchema: Type.Object(
-      {
-        message: Type.String(),
-        active_agents: Type.Array(
-          Type.Object(
-            {
-              agent_name: Type.String(),
-              agent_status: Type.Union([Type.Literal('pending_init'), Type.Literal('running')]),
-            },
-            { additionalProperties: false },
-          ),
-        ),
-      },
-      { additionalProperties: false },
-    ),
+    outputSchema: Type.Object({ message: Type.String() }, { additionalProperties: false }),
     async execute(_id, params, signal, _onUpdate, ctx) {
       const prototype = params == null ? undefined : Object.getPrototypeOf(params);
       if ((prototype !== Object.prototype && prototype !== null) || Object.keys(params).length)
@@ -701,12 +692,11 @@ ${getAgentDefinitionsDescription()}`;
         signal && parentSignal && signal !== parentSignal
           ? AbortSignal.any([signal, parentSignal])
           : signal ?? parentSignal;
-      const outcome = await waitForInput(ctx, waitSignal);
+      const outcome = await waitForInput(ctx, parentId, waitSignal);
       waitSignal?.throwIfAborted();
       const message =
         outcome === 'MailboxActivity' ? 'Wait completed.' : 'Wait interrupted by new input.';
-      const active_agents = manager?.getActiveAgents(parentId) ?? [];
-      const data = { message, active_agents };
+      const data = { message };
       return {
         ...textResult(JSON.stringify(data), data),
         structuredContent: data,

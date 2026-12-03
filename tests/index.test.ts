@@ -104,6 +104,9 @@ const hostFixture = `
   AgentManager.prototype.ready = async function() { options = this.options; };
   AgentManager.prototype.shutdown = async function() { shutdownCalls++; };
   AgentManager.prototype.listAgentInfos = () => [];
+  const runningWorker = [{ agent_name: "worker", agent_status: "running" }];
+  let activeAgents = [];
+  AgentManager.prototype.getActiveAgents = () => activeAgents;
   const notificationIdPattern = ${notificationIdPattern};
   const userMessage = content => ({ role: "user", content, timestamp: 0 });
   const notificationMessage = ({ message }) => ({ ...message, role: "custom", timestamp: 0 });
@@ -380,23 +383,19 @@ test('preserves the four tool contracts, dynamic routing, arguments, and return 
     assert.ok(!Object.hasOwn(spawned, "inheritedTools"));
     assert.ok(!Object.hasOwn(spawned, "skills"));
     assert.ok(!Object.hasOwn(spawned, "loadedSkillPaths"));
-    // "task" wakes the wait, but its sibling transitions before wait_agent returns.
     const activeReads = [];
-    let siblingStatus = "pending_init";
     AgentManager.prototype.getActiveAgents = parent => {
       activeReads.push(parent);
-      return [{ agent_name: "sibling", agent_status: siblingStatus }];
+      return [{ agent_name: "sibling", agent_status: "pending_init" }];
     };
     const signal = new AbortController().signal;
     const waiting = f.call("wait_agent", {}, f.ctx, signal);
     await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(activeReads, [], "do not snapshot at wait entry");
+    assert.deepEqual(activeReads, ["parent"], "a pending_init agent allows waiting");
     options.onCompletion({ taskName: "task", status: "completed", finalResponse: "must not repeat", parentSessionId: "parent" });
-    assert.deepEqual(activeReads, [], "do not snapshot in the notification callback");
-    siblingStatus = "running";
     const wait = await waiting;
-    assert.deepEqual(activeReads, ["parent"], "snapshot the current parent's agents once");
-    const expectedWait = { message: "Wait completed.", active_agents: [{ agent_name: "sibling", agent_status: "running" }] };
+    assert.deepEqual(activeReads, ["parent"], "only check active agents before blocking");
+    const expectedWait = { message: "Wait completed." };
     assert.deepEqual(JSON.parse(wait.content[0].text), expectedWait);
     assert.deepEqual(wait.details, expectedWait);
     assert.deepEqual(wait.structuredContent, expectedWait);
@@ -431,12 +430,7 @@ test('validates the structured wait output schema and wrappers', () => {
       assert.equal(f.tools.get(name).outputSchema, undefined, name + " must stay text-only");
     const waitSchema = f.tools.get("wait_agent").outputSchema;
     await f.emit("session_start");
-    const active_agents = [
-      { agent_name: "starting", agent_status: "pending_init" },
-      { agent_name: "doing", agent_status: "running" },
-    ];
-    AgentManager.prototype.getActiveAgents = () => active_agents;
-    const expected = { message: "Wait completed.", active_agents };
+    const expected = { message: "Wait completed." };
     for (const event of [{ status: "completed", finalResponse: "private body" }, { status: "errored", error: "private error" }]) {
       options.onCompletion({ taskName: "worker", parentSessionId: "parent", ...event });
       const result = await f.call("wait_agent", {});
@@ -447,14 +441,10 @@ test('validates the structured wait output schema and wrappers', () => {
       assert.deepEqual(result.details, expected);
     }
     for (const invalid of [
-      { message: expected.message, timed_out: false },
+      {},
+      { message: 42 },
       { ...expected, timed_out: false },
-      { message: expected.message },
-      { active_agents },
-      { ...expected, active_agents: [{ agent_name: "worker", agent_status: "running", color: "red" }] },
-      { ...expected, active_agents: [{ agent_status: "running" }] },
-      ...["completed", "errored", "interrupted", { completed: "answer" }, { errored: "failure" }].map(agent_status =>
-        ({ ...expected, active_agents: [{ agent_name: "worker", agent_status }] })),
+      { ...expected, active_agents: [] },
     ]) assert.equal(Value.Check(waitSchema, invalid), false, JSON.stringify(invalid));
     await f.emit("session_shutdown", { reason: "quit" });
   `,
@@ -475,7 +465,9 @@ test('delivers the completion and wakes a wait even when full notification outpu
     fs.rmSync(outputDir, { recursive: true });
     fs.writeFileSync(outputDir, "not a directory");
 
+    activeAgents = [{ agent_name: event.taskName, agent_status: "running" }];
     const waiting = f.call("wait_agent", {}, f.ctx, AbortSignal.timeout(2000));
+    activeAgents = [];
     options.onCompletion(event);
     assert.equal(f.messages.length, 2);
     const { content, details } = f.messages[1].message;
@@ -483,7 +475,7 @@ test('delivers the completion and wakes a wait even when full notification outpu
     assert.doesNotMatch(content, /Full output saved to:/);
     assert.equal(details.fullOutputPath, undefined);
     assert.equal(details.status, "completed");
-    assert.deepEqual((await waiting).structuredContent, { message: "Wait completed.", active_agents: [] });
+    assert.deepEqual((await waiting).structuredContent, { message: "Wait completed." });
     await f.emit("session_shutdown", { reason: "quit" });
   `,
   );
@@ -646,13 +638,15 @@ test('activity waits keep notifications compact and preserve natural or idle con
     const event = { parentSessionId: "parent", taskName: "task", status: "completed", finalResponse: "notification body" };
     for (const idle of [false, true]) {
       f.ctx.isIdle = () => idle;
+      activeAgents = [{ agent_name: event.taskName, agent_status: "running" }];
       const waiting = f.call("wait_agent", {});
       await new Promise(resolve => setImmediate(resolve));
+      activeAgents = [];
       options.onCompletion(event);
       assert.equal(f.messages.at(-1).delivery.triggerTurn, idle, "a waiter uses natural continuation unless idle");
       assert.ok(f.messages.at(-1).message.content.includes("notification body"));
       const result = await waiting;
-      const expected = { message: "Wait completed.", active_agents: [] };
+      const expected = { message: "Wait completed." };
       assert.deepEqual(JSON.parse(result.content[0].text), expected);
       assert.deepEqual(result.details, expected);
       assert.deepEqual(result.structuredContent, expected);
@@ -665,7 +659,7 @@ test('activity waits keep notifications compact and preserve natural or idle con
     assert.equal(f.messages.length, 3);
     options.onCompletion({ ...event, finalResponse: "large answer".repeat(20_000) });
     const result = await f.call("wait_agent", {});
-    assert.deepEqual(result.details, { message: "Wait completed.", active_agents: [] });
+    assert.deepEqual(result.details, { message: "Wait completed." });
     assert.ok(result.content[0].text.length < 100, "notification bodies must not leak into wait results");
     await f.emit("session_shutdown", { reason: "quit" });
   `,
@@ -680,12 +674,13 @@ test('observes every parent input source and delivery without changing the input
     await extension(f.pi);
     await f.emit("session_start");
     f.ctx.isIdle = () => false;
+    activeAgents = runningWorker;
     for (const source of ["interactive", "rpc", "extension"]) {
       for (const streamingBehavior of [undefined, "steer", "followUp"]) {
         let settled = false;
         const waiting = f.call("wait_agent", {}).then(result => { settled = true; return result; });
         await new Promise(resolve => setImmediate(resolve));
-        assert.equal(settled, false, "no child is required to wait for parent activity");
+        assert.equal(settled, false, "the wait remains pending until activity arrives");
         const input = Object.freeze({ text: "original " + source + "/" + streamingBehavior,
           source, streamingBehavior, images: Object.freeze([{ type: "image", data: "eA==", mimeType: "image/png" }]) });
         const before = structuredClone(input);
@@ -693,7 +688,7 @@ test('observes every parent input source and delivery without changing the input
         assert.ok(outcomes.every(result => result === undefined || result.action === "continue"), "wait must not handle or transform input");
         assert.deepEqual(input, before);
         const result = await waiting;
-        const expected = { message: "Wait interrupted by new input.", active_agents: [] };
+        const expected = { message: "Wait interrupted by new input." };
         assert.deepEqual(JSON.parse(result.content[0].text), expected);
         assert.deepEqual(result.details, expected);
         assert.deepEqual(result.structuredContent, expected);
@@ -718,21 +713,13 @@ test('consumes pending activity once, prefers the latest, and does not replay mo
     f.ctx.isIdle = () => false;
     const mail = { parentSessionId: "parent", taskName: "worker", status: "completed", finalResponse: "mail is retained" };
     const input = { text: "new instruction", source: "extension", streamingBehavior: "followUp" };
-    const expectBlocked = async label => {
-      const controller = new AbortController();
-      let settled = false;
-      const next = f.call("wait_agent", {}, f.ctx, controller.signal);
-      next.then(() => { settled = true; }, () => {});
-      try {
-        await new Promise(resolve => setImmediate(resolve));
-        assert.equal(settled, false, label);
-      } finally { controller.abort(new Error("cancel next wait")); }
-      await assert.rejects(next, error => error === controller.signal.reason);
-    };
+    const wait = () => f.call("wait_agent", {}, f.ctx, AbortSignal.timeout(2000));
+    const expectNoActivity = label => assert.rejects(wait(), /No active subagents to wait for/, label);
+    await expectNoActivity("no active agents or queued activity");
     const expectPending = async message => {
-      const result = await f.call("wait_agent", {}, f.ctx, AbortSignal.timeout(2000));
-      assert.deepEqual(result.details, { message, active_agents: [] });
-      await expectBlocked("each pending batch is consumed once, not replayed as a queue");
+      const result = await wait();
+      assert.deepEqual(result.details, { message });
+      await expectNoActivity("each pending batch is consumed once, not replayed as a queue");
     };
     const deliverInput = async () => {
       const message = userMessage(input.text);
@@ -765,7 +752,7 @@ test('consumes pending activity once, prefers the latest, and does not replay mo
       const outcomes = await f.emit("context", { messages });
       assert.ok(outcomes.every(result => result === undefined), "activity cleanup must not replace the model context");
       assert.deepEqual(messages, before);
-      await expectBlocked("activity already delivered to the model must not replay: " + activity);
+      await expectNoActivity("activity already delivered to the model must not replay: " + activity);
     }
     assert.equal(f.messages.length, 3, "waits must not consume or replay notification messages");
     await f.emit("session_shutdown", { reason: "quit" });
@@ -781,6 +768,7 @@ test('rechecks late input queueing and drops stale activity when a run settles',
     await extension(f.pi);
     await f.emit("session_start");
     f.ctx.isIdle = () => false;
+    activeAgents = runningWorker;
     let queued = false;
     f.ctx.hasPendingMessages = () => queued;
     const input = text => f.emit("input", { text, source: "rpc", streamingBehavior: "followUp" });
@@ -845,6 +833,7 @@ test('broadcasts activity to concurrent waits without stealing messages or cance
     await extension(f.pi);
     await f.emit("session_start");
     f.ctx.isIdle = () => false;
+    activeAgents = runningWorker;
     let interrupted = 0, finished = 0;
     AgentManager.prototype.interruptAgent = async () => { interrupted++; };
     const controller = new AbortController();
@@ -867,13 +856,14 @@ test('broadcasts activity to concurrent waits without stealing messages or cance
     await nestedRejection;
     assert.equal(interrupted, 0);
     options.onCompletion({ parentSessionId: "other", taskName: "ignored", status: "completed", finalResponse: null });
-    options.onActivityChange({ parentSessionId: "parent", taskName: "worker", status: "interrupted" });
+    options.onActivityChange({ parentSessionId: "parent", taskName: "sibling", status: "interrupted" });
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(finished, 0, "other sessions and status-only updates are not notification activity");
+    activeAgents = [];
     const event = { parentSessionId: "parent", taskName: "worker", status: "completed", finalResponse: "original child output" };
     options.onCompletion(event);
     const results = await Promise.all(waits);
-    results.forEach(result => assert.deepEqual(result.details, { message: "Wait completed.", active_agents: [] }));
+    results.forEach(result => assert.deepEqual(result.details, { message: "Wait completed." }));
     assert.equal(f.messages.length, 1, "one original notification serves every waiter");
     assert.ok(f.messages[0].message.content.includes("original child output"));
     assert.equal(f.messages[0].delivery.triggerTurn, false);
@@ -891,6 +881,7 @@ test('cancels and detaches old waits on session start and shutdown, clearing pen
     const f = host();
     await extension(f.pi);
     await f.emit("session_start");
+    activeAgents = runningWorker;
     const mail = { parentSessionId: "parent", taskName: "old", status: "completed", finalResponse: "old session output" };
     for (const lifecycle of ["session_start", "session_shutdown"]) {
       const controller = new AbortController();
@@ -952,13 +943,10 @@ test('requires empty wait arguments and registers no timer', () => {
     }
     // Direct tool execution also rejects instead of relying on native validation.
     for (const params of [...invalid, new Map([["timeout_ms", 10000]])]) {
-      const controller = new AbortController();
-      const rejection = assert.rejects(f.call("wait_agent", params, f.ctx, controller.signal),
-        error => error !== controller.signal.reason, JSON.stringify(params));
-      await new Promise(resolve => setImmediate(resolve));
-      controller.abort(new Error("invalid arguments entered a wait"));
-      await rejection;
+      await assert.rejects(f.call("wait_agent", params, f.ctx, AbortSignal.timeout(2000)),
+        /wait_agent takes no arguments/, JSON.stringify(params));
     }
+    activeAgents = runningWorker;
     const original = globalThis.setTimeout;
     const timers = [];
     globalThis.setTimeout = (callback, ms, ...args) => {
@@ -973,7 +961,7 @@ test('requires empty wait arguments and registers no timer', () => {
       assert.equal(settled, false, "without activity the wait stays pending");
       assert.deepEqual(timers, [], "wait_agent must not schedule a timeout");
       await f.emit("input", { text: "wake the timerless wait", source: "interactive" });
-      assert.deepEqual((await waiting).structuredContent, { message: "Wait interrupted by new input.", active_agents: [] });
+      assert.deepEqual((await waiting).structuredContent, { message: "Wait interrupted by new input." });
       assert.deepEqual(timers, []);
     } finally {
       globalThis.setTimeout = original;
@@ -1055,6 +1043,7 @@ test('only native parent cancellation suppresses notification wakeups until a re
         options.onCompletion({ parentSessionId: "parent", taskName: "errored-child", status: "errored", error: "child budget exceeded" });
       }],
     ];
+    activeAgents = runningWorker;
     for (const [label, interrupted, prepare] of cases) {
       const f = host(), controller = new AbortController();
       f.ctx.signal = controller.signal;
@@ -1864,7 +1853,7 @@ test.each(runtimes)(
       '// @options: {"timeout_ms": 15000}',
       'await tools.spawn_agent({ task_name: "worker", message: "first" });',
       'const checkWait = result => {',
-      '  if (result === null || typeof result !== "object" || Object.keys(result).sort().join() !== "active_agents,message" || result.message !== "Wait completed." || !Array.isArray(result.active_agents) || result.active_agents.length !== 0) throw new Error("wait contract: " + JSON.stringify(result));',
+      '  if (result === null || typeof result !== "object" || Object.keys(result).join() !== "message" || result.message !== "Wait completed.") throw new Error("wait contract: " + JSON.stringify(result));',
       '};',
       'checkWait(await tools.wait_agent({}));',
       'const failures = await Promise.allSettled([tools.send_message({ target: "missing", message: "never delivered" }), tools.wait_agent({ timeout_ms: null })]);',
@@ -1894,7 +1883,7 @@ test.each(runtimes)(
           pi.on("tool_result", event => {
             if (event.toolName !== "wait_agent" || event.isError) return;
             assert.equal(notices.length, ++waitCalls, "each wait must consume a new completion notification");
-            assert.deepEqual(event.structuredContent, { message: "Wait completed.", active_agents: [] });
+            assert.deepEqual(event.structuredContent, { message: "Wait completed." });
             if (waitCalls === 2) return { content: [{ type: "text", text: redaction }] };
           });
           pi.on("tool_execution_end", event => {
@@ -2012,6 +2001,7 @@ test.each(
       const busyChildren = notificationBatch ? ["A", "B", "C"] :
         activity === "steer-gap" || activity === "queued-follow-up" ? ["G"] : [];
       const queued = busyChildren.length > 0;
+      const waitForParentInput = !queued && activity !== "notification";
       const waitCount = interleavedCustom ? 3 : notificationBatch && !abortAndResume ? 2 : 1;
       const fixture = (name, config) => {
         const directory = path.join(agentDir, activity + "-" + name);
@@ -2023,8 +2013,11 @@ test.each(
       };
       const child = fixture("child", { prefix: "child", responseGate: true });
       const script = [
-        ...(activity === "notification" ? ['await tools.spawn_agent({ task_name: "worker", message: "original child task" });'] : []),
+        waitForParentInput
+          ? 'await tools.spawn_agent({ task_name: "input-worker", message: "stay active during the wait" });'
+          : 'await tools.spawn_agent({ task_name: "worker", message: "original child task" });',
         'const result = await tools.wait_agent({});',
+        ...(waitForParentInput ? ['await tools.interrupt_agent({ target: "input-worker" });'] : []),
         'text({ marker: "activity-wait-returned", result });',
       ].join("\n");
       const parent = fixture("parent", queued ? {
@@ -2032,7 +2025,8 @@ test.each(
         toolCalls: [{ name: "fixture_tool", arguments: {} },
           ...Array.from({ length: waitCount }, () => ({ name: "wait_agent", arguments: {} }))],
       } : { prefix: "parent", codemodeScript: script });
-      const releaseChild = () => fs.writeFileSync(path.join(child.directory, "release-response"), "");
+      const responseGate = path.join(child.directory, "release-response");
+      const releaseChild = () => fs.writeFileSync(responseGate, "");
       const readEvents = () => fs.readFileSync(path.join(parent.directory, "sdk-events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
       const configDir = path.join(agentDir, "pi-subagents");
       fs.mkdirSync(configDir, { recursive: true });
@@ -2052,17 +2046,9 @@ test.each(
       const streamingBehavior = activity === "queued-follow-up" ? "followUp" : "steer";
       const queueInput = () => session.prompt(input, { source: "rpc", streamingBehavior });
       let session;
-      const assertWaitBlocked = async (id, label, ctx) => {
-        const controller = new AbortController();
-        const wait = session.getToolDefinition("wait_agent").execute(id, {}, controller.signal, undefined, ctx);
-        let settled = false;
-        wait.then(() => { settled = true; }, () => { settled = true; });
-        try {
-          await new Promise(resolve => setImmediate(resolve));
-          assert.equal(settled, false, label);
-        } finally { controller.abort(new Error("cancel probe wait")); }
-        await within(assert.rejects(wait, error => error === controller.signal.reason), id + ": probe wait did not abort");
-      };
+      const assertIdleWaitRejected = (id, label, ctx) => assert.rejects(
+        session.getToolDefinition("wait_agent").execute(id, {}, AbortSignal.timeout(2000), undefined, ctx),
+        /No active subagents to wait for/, label);
       const services = await createAgentSessionServices({ cwd: agentDir, agentDir, settingsManager,
         resourceLoaderOptions: {
           noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
@@ -2089,6 +2075,7 @@ test.each(
                 assert.equal(spawned.details.task_name, "worker");
                 releaseChild();
                 await within(earlyNotice.promise, "early child did not notify");
+                fs.rmSync(responseGate); // The input worker must stay active until the wait returns.
               }
             });
             pi.on("tool_execution_start", async (event, ctx) => {
@@ -2116,7 +2103,7 @@ test.each(
               waitResults.push(event);
               if (!notificationBatch || event.isError) return;
               // This awaited hook runs before Pi starts the next turn or drains more steering.
-              await assertWaitBlocked("same-context-" + waitResults.length,
+              await assertIdleWaitRejected("same-context-" + waitResults.length,
                 "a wait must not consume the same batch twice in one context", ctx);
             });
           }],
@@ -2180,7 +2167,6 @@ test.each(
         assert.equal(waitResults.length, waitCount);
         const expected = {
           message: activity === "notification" || notificationBatch ? "Wait completed." : "Wait interrupted by new input.",
-          active_agents: [],
         };
         for (const { isError, result } of waitResults) {
           assert.equal(isError, false);
@@ -2225,7 +2211,7 @@ test.each(
           assert.deepEqual(noticesIn(request.userTexts), [{ agent_name: "worker", status: "completed", final_response: "child: original child task" }]);
           assert.equal(session.messages.filter(message => message.role === "custom" && message.customType === "pi-subagent-completion").length, 1);
         }
-        await assertWaitBlocked("after-request", "context preparation cleared already-delivered pending activity",
+        await assertIdleWaitRejected("after-request", "context preparation cleared already-delivered pending activity",
           session.extensionRunner.createContext());
         assert.deepEqual(errors, []);
       } finally {
@@ -2459,14 +2445,11 @@ test.each(runtimes)(
         const waitForActivity = () => call("wait_agent", {}, { signal: AbortSignal.timeout(5000) });
         const waitingForInput = waitForActivity();
         await session.prompt("wake the wait while the worker is still gated", { source: "rpc", streamingBehavior: "steer" });
-        assertWait(await waitingForInput, {
-          message: "Wait interrupted by new input.",
-          active_agents: [{ agent_name: "worker", agent_status: "running" }],
-        });
+        assertWait(await waitingForInput, { message: "Wait interrupted by new input." });
         const waiting = waitForActivity();
         await delay(5);
         fs.writeFileSync(path.join(childFixture.directory, "release-response"), "");
-        assertWait(await waiting, { message: "Wait completed.", active_agents: [] });
+        assertWait(await waiting, { message: "Wait completed." });
         await reclaimed("initial completion");
         const finished = agent("worker");
         assert.equal(finished?.status, "completed");
@@ -2475,7 +2458,7 @@ test.each(runtimes)(
           const waiting = waitForActivity();
           await delay(5);
           fs.writeFileSync(path.join(childFixture.directory, "release-response"), "");
-          assertWait(await waiting, { message: "Wait completed.", active_agents: [] });
+          assertWait(await waiting, { message: "Wait completed." });
           // A repeated wait can consume earlier pending activity; reclaimed() below is the terminal cleanup gate.
         };
         settingsManager.setProjectTrusted(true);
@@ -2531,12 +2514,9 @@ test.each(runtimes)(
       assert.equal(idleNotifications.length, 11);
       assert.deepEqual(idleNotifications.at(-1), { agent_name: "idle", status: "completed", final_response: "child: idle result" });
       for (let attempt = 0; attempt < 2; attempt++) {
-        const controller = new AbortController();
-        const waiting = session.getToolDefinition("wait_agent").execute("late-wait", {}, controller.signal, undefined, ctx);
-        const rejection = assert.rejects(waiting, error => error === controller.signal.reason);
-        await delay(5);
-        controller.abort(new Error("late waits do not replay old completions"));
-        await rejection;
+        await assert.rejects(
+          session.getToolDefinition("wait_agent").execute("late-wait", {}, AbortSignal.timeout(2000), undefined, ctx),
+          /No active subagents to wait for/, "late waits do not replay old completions");
       }
       await delay(10);
       assert.equal(parentRequests.length, 3, "late/repeated waits must not trigger another notification or turn");
@@ -4591,10 +4571,7 @@ test('public tools carry native usage through metadata and the detail footer', a
     await done(10);
     const beforeWait = sent.length;
     const wait = await execute('wait_agent', {});
-    expect(JSON.parse(wait.content[0].text)).toEqual({
-      message: 'Wait completed.',
-      active_agents: [],
-    });
+    expect(JSON.parse(wait.content[0].text)).toEqual({ message: 'Wait completed.' });
     expect(wait.details).toEqual(JSON.parse(wait.content[0].text));
     expect(wait.structuredContent).toEqual(wait.details);
     expect(sent).toHaveLength(beforeWait);
@@ -4658,7 +4635,7 @@ test('public tools carry native usage through metadata and the detail footer', a
     await commands.get('subagents').handler('', ctx);
     expect(detailOpened).toBe(1);
     const resumed = JSON.parse((await execute('wait_agent', {})).content[0].text);
-    expect(resumed).toEqual({ message: 'Wait completed.', active_agents: [] });
+    expect(resumed).toEqual({ message: 'Wait completed.' });
     const { notificationId, ...details } = sent.at(-1).details;
     expect(notificationId).toMatch(notificationIdPattern);
     expect(details).toEqual({ agent_name: 'worker', status: 'completed' });
