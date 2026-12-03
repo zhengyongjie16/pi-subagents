@@ -1,6 +1,6 @@
 {
   "name": "@ulysseszh/pi-subagents",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Session-scoped subagents for Pi with templates, waits, steering, and a live overlay.",
   "type": "module",
   "license": "MIT",
