@@ -161,7 +161,9 @@ export async function createChildSession(options: ChildSessionOptions): Promise<
                       ...message,
                       sections: Object.fromEntries(
                         Object.entries(message.sections).filter(([name]) =>
-                          ['preamble', 'tools', 'rules', 'addendum'].includes(name),
+                          ['preamble', 'tools', 'rules', 'addendum', 'model', 'codemode'].includes(
+                            name,
+                          ),
                         ),
                       ),
                     }

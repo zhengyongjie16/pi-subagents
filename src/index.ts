@@ -135,9 +135,10 @@ function listBrowserAgents(manager: AgentManager, scopeId: string) {
 
 export default async function index_(pi: ExtensionAPI) {
   let nativeCodemodeRenderers: ToolRenderers = {};
-  // Collect native codemode presentation hooks.
+  // Capture native codemode renderers without subscribing to its runtime events.
   await createCodemodeExtension()({
     ...pi,
+    on: () => () => {},
     registerTool(definition) {
       if (definition.name !== 'codemode') return;
       const renderers = defineTool(definition);

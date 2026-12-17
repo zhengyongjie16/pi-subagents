@@ -123,16 +123,24 @@ describe('child session configuration', () => {
         if (event === 'context_with_system') transform = handler;
       },
     } as unknown as ExtensionAPI);
+    const keptSections = {
+      preamble: 'base',
+      tools: 'available',
+      rules: 'scope',
+      model: 'test/model',
+      codemode: 'Use read through codemode',
+    };
+    const keptPatch = { addendum: 'append', rules: null, model: 'test/model-next', codemode: null };
     const system = {
       role: 'system' as const,
       content: systemText,
-      sections: { preamble: 'base', tools: 'available', rules: 'scope', docs: 'Pi docs' },
+      sections: { ...keptSections, docs: 'Pi docs' },
       timestamp: 0,
     };
     const patch = {
       role: 'system' as const,
       content: '',
-      sections: { addendum: 'append', rules: null, skills: 'skill summary', cwd: 'project path' },
+      sections: { ...keptPatch, skills: 'skill summary', cwd: 'project path' },
       toolsRemoved: [{ name: 'retired_tool' }],
       timestamp: 1,
     };
@@ -142,11 +150,7 @@ describe('child session configuration', () => {
       messages: [system, user, patch],
     };
     expect(await transform!(event, {} as ExtensionContext)).toEqual({
-      messages: [
-        { ...system, sections: { preamble: 'base', tools: 'available', rules: 'scope' } },
-        user,
-        { ...patch, sections: { addendum: 'append', rules: null } },
-      ],
+      messages: [{ ...system, sections: keptSections }, user, { ...patch, sections: keptPatch }],
     });
   });
 

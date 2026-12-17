@@ -112,7 +112,7 @@ A non-empty template extension list replaces the top-level `extensions` in `conf
 
 Under `~/.pi/agent/pi-subagents/`, optional `SYSTEM.md` replaces the default base, including the built-in rule above; missing or blank content uses native defaults. Optional `APPEND_SYSTEM.md` appends user instructions to either base without replacing it.
 
-Generated prompts sent to the model retain only the base, tools, rules, and appended instructions; generated docs, skill summaries, and cwd sections are omitted. User-authored text and tool declarations are unchanged. Global/project `SYSTEM.md` and `APPEND_SYSTEM.md` are not loaded automatically.
+Generated prompts sent to the model retain the base, tools, rules, appended instructions, and Pi's model identity and Codemode tool catalog when present. Generated docs, skill summaries, and cwd sections are omitted. User-authored text and tool declarations are unchanged. Global/project `SYSTEM.md` and `APPEND_SYSTEM.md` are not loaded automatically.
 
 Skills follow Pi's native discovery, settings, and project trust; parent-session skill selections are not copied. Automatic extension, prompt-template, theme, and context-file discovery is disabled, including `AGENTS.md` and `CLAUDE.md`. Apart from the native codemode and tool-search providers, only explicitly configured extensions are loaded.
 
