@@ -105,6 +105,17 @@ function tokenText(
   return paint(theme, 'dim', amount + (compact ? '' : ' token')) + annotation;
 }
 
+function formatElapsed(elapsedMs: number | undefined): string {
+  if (elapsedMs === undefined || !Number.isFinite(elapsedMs) || elapsedMs < 0) return '';
+  const totalSeconds = Math.floor(elapsedMs / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor(totalSeconds / 60) % 60;
+  const seconds = totalSeconds % 60;
+  return [hours ? `${hours}h` : '', minutes ? `${minutes}m` : '', `${seconds}s`]
+    .filter(Boolean)
+    .join(' ');
+}
+
 function modelText(snapshot: AgentWidgetSnapshot, width: number): string {
   const base = [sanitize(snapshot.provider ?? ''), sanitize(snapshot.modelId ?? '')]
     .filter(Boolean)
@@ -128,11 +139,7 @@ function agentHeader(
   const minNameWidth = Math.min(nameWidth, 4);
   const badgePadding = color ? 2 : 0;
   const thinking = sanitize(snapshot.thinking ?? '');
-  const elapsed = snapshot.elapsedMs;
-  const duration =
-    elapsed !== undefined && Number.isFinite(elapsed) && elapsed >= 0
-      ? `${Math.floor(elapsed / 1000)}s`
-      : '';
+  const duration = formatElapsed(snapshot.elapsedMs);
   const tail = [tokenText(snapshot, theme), duration ? paint(theme, 'dim', duration) : '']
     .filter(Boolean)
     .join(' · ');
@@ -181,7 +188,11 @@ function agentHeader(
       .join(' ');
   }
   const status = snapshot.status === 'pending_init' ? 'initializing' : 'running';
-  return renderAgentBadge(name, theme, color, 'accent', false) + ' ' + paint(theme, 'dim', status);
+  const statusText =
+    duration && nameWidth + status.length + duration.length + 2 <= width
+      ? `${status} ${duration}`
+      : status;
+  return renderAgentBadge(name, theme, color, 'accent', false) + ' ' + paint(theme, 'dim', statusText);
 }
 
 function agentsTitle(active: boolean, theme?: Theme): string {

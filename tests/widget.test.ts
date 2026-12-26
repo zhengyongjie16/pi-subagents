@@ -114,7 +114,40 @@ test('shows initialization, then deduplicated active tools, then the first publi
   expect(view.text()).not.toMatch(/private second line|https:\/\/|\x85/);
 });
 
-test('preserves thinking, context and elapsed data when clipping a long model name', () => {
+test('updates elapsed time across minute and hour boundaries without padding', () => {
+  let elapsedMs: number | undefined;
+  const view = host();
+  controller(() => [snapshot({ elapsedMs })]).attach(view.ctx);
+
+  const cases = [
+    [undefined, ''],
+    [-1, ''],
+    [NaN, ''],
+    [Infinity, ''],
+    [0, '0s'],
+    [999, '0s'],
+    [1_999, '1s'],
+    [59_999, '59s'],
+    [60_000, '1m 0s'],
+    [61_999, '1m 1s'],
+    [3_599_999, '59m 59s'],
+    [3_600_000, '1h 0s'],
+    [3_601_000, '1h 1s'],
+    [3_661_000, '1h 1m 1s'],
+    [90_121_000, '25h 2m 1s'],
+  ] as const;
+  for (const [ms, duration] of cases) {
+    elapsedMs = ms;
+    tickTimers();
+    const row = stripVTControlCharacters(view.render()[1]);
+    expect(row).toEndWith(duration ? `worker · ${duration}` : 'worker');
+  }
+});
+
+test.each([
+  [32, 4_500, '4s'],
+  [36, 39_599_000, '10h 59m 59s'],
+] as const)('preserves thinking, context and elapsed data at width %i', (width, elapsedMs, duration) => {
   const view = host();
   const modelId = '中文-very-long-model-id'.repeat(10);
   controller(() => [
@@ -126,17 +159,27 @@ test('preserves thinking, context and elapsed data when clipping a long model na
       tokens: 8_200,
       contextUsage: { contextWindow: 500_000, tokens: 0, percent: 0 },
       compactionCount: 2,
-      elapsedMs: 4500,
+      elapsedMs,
     }),
   ]).attach(view.ctx);
 
-  const width = 32;
   const row = view.render(width)[1];
   expect(visibleWidth(row)).toBeLessThanOrEqual(width);
-  for (const value of ['worker', '/high', '8.2k', '0%', '↓2', '4s']) {
+  for (const value of ['worker', '/high', '8.2k', '0%', '↓2']) {
     expect(row).toContain(value);
   }
   expect(row).not.toContain(modelId);
+  expect(stripVTControlCharacters(row)).toEndWith(` ${duration}`);
+});
+
+test('keeps the whole timer on the compact status row when space permits', () => {
+  const view = host();
+  controller(() => [
+    snapshot({ thinking: 'high', tokens: 8_200, elapsedMs: 39_599_000 }),
+  ]).attach(view.ctx);
+
+  expect(stripVTControlCharacters(view.render(26)[1])).toBe('worker running 10h 59m 59s');
+  expect(stripVTControlCharacters(view.render(25)[1])).toBe('worker running');
 });
 
 test('counts all agents while reserving editor space in a short terminal', () => {
