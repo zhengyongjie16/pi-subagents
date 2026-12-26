@@ -59,7 +59,7 @@ An optional `shortcut` setting opens the browser directly; no shortcut is assign
 | `spawn_agent`     | Start fresh-context background work                                                |
 | `wait_agent`      | Wait for parent input or an agent notification; return `{ message }`               |
 | `send_message`    | Steer active work or continue a saved session                                      |
-| `interrupt_agent` | Request cooperative cancellation while preserving history                          |
+| `stop_agent`      | Request cooperative cancellation while preserving history                          |
 
 Keep the `task_name` returned by `spawn_agent` for follow-up messages or interrupts. Results arrive as notifications; use `/subagents` to browse history in the TUI.
 

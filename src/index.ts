@@ -764,8 +764,8 @@ ${getAgentDefinitionsDescription()}`;
   });
 
   pi.registerTool({
-    name: 'interrupt_agent',
-    label: 'Interrupt Agent',
+    name: 'stop_agent',
+    label: 'Stop Agent',
     description:
       "Request interruption of a subagent's current run, if any. Use send_message for follow-up work.",
     parameters: Type.Object({
@@ -784,12 +784,12 @@ ${getAgentDefinitionsDescription()}`;
         const result = await ensureManager(ctx).interruptAgent(parentSessionId(ctx), params.target);
         return textResult('Interrupt request handled.', result);
       } catch (error) {
-        throw new Error(`interrupt_agent failed: ${formatAgentError(error)}`);
+        throw new Error(`stop_agent failed: ${formatAgentError(error)}`);
       }
     },
     renderCall(args: any, theme: Theme) {
       return new Text(
-        theme.fg('toolTitle', theme.bold('interrupt_agent ')) +
+        theme.fg('toolTitle', theme.bold('stop_agent ')) +
           theme.fg('accent', args.target || '?'),
         0,
         0,

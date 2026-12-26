@@ -282,9 +282,9 @@ function notificationBody(message: CompletionMessage) {
 test('registers and forwards scoped spawn, follow-up, and interrupt requests', async () => {
   await host.start();
   expect([...host.tools.keys()].sort()).toEqual([
-    'interrupt_agent',
     'send_message',
     'spawn_agent',
+    'stop_agent',
     'wait_agent',
   ]);
   const args = { task_name: 'review/parser', message: 'Check parsing', agent_type: 'explorer' };
@@ -328,7 +328,7 @@ test('registers and forwards scoped spawn, follow-up, and interrupt requests', a
   });
   expect(send).toHaveBeenCalledWith('parent', args.task_name, 'Also check Unicode');
   expect(followUp.details).toEqual({ target: args.task_name, delivery: 'steer' });
-  const stopped = await host.call('interrupt_agent', { target: args.task_name });
+  const stopped = await host.call('stop_agent', { target: args.task_name });
   expect(interrupt).toHaveBeenCalledWith('parent', args.task_name);
   expect(stopped.details).toEqual({ previous_status: 'running' });
 });
