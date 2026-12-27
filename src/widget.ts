@@ -6,8 +6,11 @@ import {
   parseColor,
   truncateToWidth,
   visibleWidth,
+  wrapTextWithAnsi,
   type Component,
   type TUI,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
 } from '@earendil-works/pi-tui';
 import { stripVTControlCharacters } from 'node:util';
 import type { AgentWidgetSnapshot } from './core.js';
@@ -19,7 +22,8 @@ import {
 } from './color.js';
 
 const WIDGET_KEY = 'pi-subagents';
-const MAX_LINES = 12;
+const MAX_COLLAPSED_LINES = 12;
+const PARENT_RESERVED_LINES = 10;
 // Radius-style flowing bands, narrowed to fit the six-letter title.
 const TITLE_COLORS = ['#4d9abf', '#83ccd2', '#f1be57', '#f09082'].map((hex) => parseColor(hex));
 const TITLE_CHARS_PER_COLOR = 2;
@@ -45,7 +49,18 @@ interface Mount {
   theme?: Theme;
   disposed: boolean;
   renderFailed: boolean;
+  expanded: boolean;
+  renderWidth?: number;
+  footerY?: number;
+  footerPress?: TuiMouseEvent;
   component: WidgetComponent;
+}
+
+interface WidgetLayout {
+  count: number;
+  expanded: boolean;
+  canExpand: boolean;
+  footerY?: number;
 }
 
 function preview(value: string | undefined): string | undefined {
@@ -236,6 +251,7 @@ function heading(width: number, counts: AgentStatusCounts, theme?: Theme): strin
 export class AgentSummaryWidget {
   private ctx?: ExtensionContext;
   private parentId?: string;
+  private maxAgents = 0;
   private snapshots: readonly AgentWidgetSnapshot[] = [];
   private statusCounts: AgentStatusCounts = EMPTY_STATUS_COUNTS;
   private registration?: object;
@@ -249,9 +265,13 @@ export class AgentSummaryWidget {
     private readonly getSnapshots: () => readonly AgentWidgetSnapshot[],
     private readonly onError: (error: unknown) => void,
     private readonly getStatusCounts?: () => AgentStatusCounts,
+    private readonly onBrowse?: (
+      ctx: ExtensionContext,
+      isMounted: () => boolean,
+    ) => void | Promise<void>,
   ) {}
 
-  attach(ctx: ExtensionContext): void {
+  attach(ctx: ExtensionContext, maxAgents: number): void {
     if (this.disposed) return;
     try {
       if (ctx.mode !== 'tui') {
@@ -268,12 +288,24 @@ export class AgentSummaryWidget {
         this.snapshots = [];
         this.statusCounts = EMPTY_STATUS_COUNTS;
       }
-      // Event handlers receive fresh contexts even when the parent TUI is unchanged.
+      // Pi can supply different contexts and UI wrappers for the same parent TUI.
       this.ctx = ctx;
       this.parentId = parentId;
+      this.maxAgents = maxAgents;
       this.refresh();
     } catch (error) {
       this.report(error);
+    }
+  }
+
+  toggle(ctx: ExtensionContext): boolean {
+    try {
+      const mount = this.mount;
+      if (!mount || !this.isCurrentMount(mount, ctx)) return false;
+      return this.toggleLayout(mount, this.layout(mount, this.currentWidth(mount), true));
+    } catch (error) {
+      this.report(error);
+      return false;
     }
   }
 
@@ -309,6 +341,11 @@ export class AgentSummaryWidget {
       }
       if (!this.registration) this.registerWidget();
       if (!this.registration) return;
+      const mount = this.mount;
+      if (mount?.expanded && !this.layout(mount, this.currentWidth(mount)).expanded) {
+        mount.expanded = false;
+        mount.footerY = undefined;
+      }
       if (this.snapshots.length || this.statusCounts.running > 0) this.startTimer();
       else this.stopTimer(); // Keep settled totals visible without a background timer.
       this.syncSpinner();
@@ -336,12 +373,20 @@ export class AgentSummaryWidget {
             theme,
             disposed: false,
             renderFailed: false,
+            expanded: false,
             component: {
               render: (width) => this.render(mount, width),
-              invalidate() {}, // Rendering is stateless and always uses the current theme.
+              handleMouse: (event) => this.handleMouse(mount, event),
+              invalidate: () => {
+                mount.footerY = undefined;
+                mount.footerPress = undefined;
+              },
               dispose: () => {
                 if (mount.disposed) return;
                 mount.disposed = true;
+                mount.expanded = false;
+                mount.footerY = undefined;
+                mount.footerPress = undefined;
                 mount.tui = undefined;
                 mount.theme = undefined;
                 if (this.mount !== mount) return;
@@ -366,35 +411,138 @@ export class AgentSummaryWidget {
     }
   }
 
+  private currentWidth(mount: Mount): number {
+    return mount.tui?.terminal?.columns ?? mount.renderWidth ?? 2;
+  }
+
+  private layout(mount: Mount, width: number, checkDraft = mount.expanded): WidgetLayout {
+    const rows = mount.tui?.terminal?.rows;
+    // Keep room for the parent editor and status, even when expanded.
+    const available =
+      typeof rows === 'number' && Number.isFinite(rows)
+        ? Math.max(1, Math.floor(rows) - PARENT_RESERVED_LINES)
+        : MAX_COLLAPSED_LINES;
+    if (width <= 1 || available === 1) return { count: 0, expanded: false, canExpand: false };
+    const total = this.snapshots.length;
+    const budget = Math.min(MAX_COLLAPSED_LINES, available);
+    const overflow = 1 + total * 2 > budget;
+    const spare = available - (2 + total * 2);
+    const canExpand =
+      overflow &&
+      total <= this.maxAgents &&
+      spare >= 0 &&
+      (!checkDraft || this.draftFits(width, rows ?? 0, spare));
+    const expanded = mount.expanded && canExpand;
+    const count = expanded || !overflow ? total : Math.floor((budget - 2) / 2);
+    return { count, expanded, canExpand, footerY: overflow ? 1 + count * 2 : undefined };
+  }
+
+  private draftFits(width: number, rows: number, spare: number): boolean {
+    // The base reserve covers a one-line input. Budget for extra editor rows near the limit.
+    const budget = spare + 1;
+    if (budget >= Math.max(5, Math.floor(rows * 0.3))) return true; // Pi caps visible editor rows.
+    const draft = this.ctx?.ui.getEditorText?.();
+    if (!draft) return true;
+    const columns = Math.max(1, width - 1); // Leave space for the cursor.
+    // Don't lay out a large expanded paste just to decide whether to open the browser.
+    return draft.length <= width * budget * 4 && wrapTextWithAnsi(draft, columns).length <= budget;
+  }
+
+  private isCurrentMount(mount: Mount, ctx: ExtensionContext): boolean {
+    const attached = this.ctx;
+    return (
+      !this.disposed &&
+      !mount.disposed &&
+      this.mount === mount &&
+      attached?.mode === 'tui' &&
+      attached.sessionManager.getSessionId() === this.parentId &&
+      (ctx === attached ||
+        (ctx.mode === 'tui' && ctx.sessionManager.getSessionId() === this.parentId))
+    );
+  }
+
+  private toggleLayout(mount: Mount, layout: WidgetLayout): boolean {
+    if (!mount.expanded && !layout.canExpand) return false;
+    mount.expanded = !mount.expanded;
+    mount.footerY = undefined; // The next frame may put the footer on a different row.
+    mount.footerPress = undefined;
+    this.requestRender();
+    return true;
+  }
+
+  private handleMouse(mount: Mount, event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    const press = mount.footerPress;
+    if (event.type === 'release' && press) {
+      // Pi dispatches the synthesized click immediately after release, if there is a click.
+      queueMicrotask(() => {
+        if (mount.footerPress === press) mount.footerPress = undefined;
+      });
+    }
+    if (event.type === 'press' || event.type === 'drag' || event.type === 'click')
+      mount.footerPress = undefined;
+    if (
+      (event.type !== 'press' && event.type !== 'click') ||
+      event.button !== 'left' ||
+      event.y !== mount.footerY ||
+      !(event.y < event.height) ||
+      event.width !== mount.renderWidth ||
+      !(event.x >= 0 && event.x < event.width)
+    )
+      return;
+    try {
+      const ctx = this.ctx;
+      if (!ctx || mount.tui?.mode !== 'fullscreen' || !this.isCurrentMount(mount, ctx)) return;
+      // Pi can retarget a click to an older press, and samples may change between frames.
+      const width = Math.min(event.width, this.currentWidth(mount));
+      if (event.x >= width) return;
+      const layout = this.layout(mount, width, mount.expanded || event.type === 'click');
+      if (layout.footerY !== event.y || layout.expanded !== mount.expanded) return;
+      if (event.type === 'press') mount.footerPress = event;
+      else {
+        if (
+          !press ||
+          press.y !== event.y ||
+          press.screenX !== event.screenX ||
+          press.screenY !== event.screenY
+        )
+          return;
+        if (!this.toggleLayout(mount, layout)) void this.browse(ctx, mount);
+      }
+      // Handling press lets Pi synthesize click; neither press nor fallback needs a redraw.
+      return { handled: true, render: false };
+    } catch (error) {
+      this.report(error);
+    }
+  }
+
+  private async browse(ctx: ExtensionContext, mount: Mount): Promise<void> {
+    try {
+      await this.onBrowse?.(ctx, () => this.mount === mount && !mount.disposed);
+    } catch (error) {
+      this.report(error);
+    }
+  }
+
   private render(mount: Mount, availableWidth: number): string[] {
     const width = Number.isFinite(availableWidth) ? Math.max(0, Math.floor(availableWidth)) : 0;
+    mount.renderWidth = width;
+    mount.footerY = undefined;
     try {
       if (
         this.disposed ||
         mount.disposed ||
+        this.mount !== mount ||
         this.ctx?.mode !== 'tui' ||
-        !this.hasSummary() ||
-        width === 0
+        !this.hasSummary()
       )
         return [];
+      const { count, expanded, footerY } = this.layout(mount, width);
+      mount.expanded = expanded;
+      if (width === 0) return [];
       const theme = this.ctx?.ui.theme ?? mount.theme;
-      const rows = mount.tui?.terminal?.rows;
-      // Reserve parent editor/status space rather than consuming a short terminal.
-      const budget =
-        typeof rows === 'number' && Number.isFinite(rows)
-          ? Math.max(1, Math.min(MAX_LINES, Math.floor(rows) - 10))
-          : MAX_LINES;
       const lines = [heading(width, this.statusCounts, theme)];
-      if (budget === 1 || width === 1) {
-        const fitted = lines.map((line) => truncateToWidth(line, width, '…'));
-        mount.renderFailed = false;
-        return fitted;
-      }
-      const allFit = 1 + this.snapshots.length * 2 <= budget;
-      const count = allFit ? this.snapshots.length : Math.max(0, Math.floor((budget - 2) / 2));
-      const hidden = this.snapshots.length - count;
       for (let index = 0; index < count; index++) {
-        const last = index === count - 1 && hidden === 0;
+        const last = index === count - 1 && footerY === undefined;
         const prefix =
           paint(theme, 'dim', last ? '└─ ' : '├─ ') +
           paint(theme, 'accent', this.spinner?.frame() ?? '') +
@@ -411,8 +559,15 @@ export class AgentSummaryWidget {
             : paint(theme, 'dim', branch + (detail ?? thinkingLabel)),
         );
       }
-      if (hidden) lines.push(paint(theme, 'dim', `└─ +${hidden} more · /subagents`));
+      if (footerY !== undefined) {
+        const footer = expanded
+          ? 'show less ▴'
+          : `+${this.snapshots.length - count} more · show more ▸`;
+        const color = this.statusCounts.running > 0 ? 'accent' : 'dim';
+        lines.push(paint(theme, 'dim', '└─ ') + paint(theme, color, footer));
+      }
       const fitted = lines.map((line) => truncateToWidth(line, width, '…'));
+      mount.footerY = footerY;
       mount.renderFailed = false;
       return fitted;
     } catch (error) {

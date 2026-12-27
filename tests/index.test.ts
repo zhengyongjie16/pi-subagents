@@ -11,7 +11,7 @@ import type {
   ExtensionToolContext,
   ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
-import { visibleWidth, type Component } from '@earendil-works/pi-tui';
+import { visibleWidth, type Component, type TuiMode } from '@earendil-works/pi-tui';
 import { Value } from 'typebox/value';
 import type {
   AgentCompletionEvent,
@@ -59,10 +59,15 @@ function createHost() {
     ReturnType<InstanceType<typeof AgentManager>['getActiveAgents']>
   >();
   const theme = { fg: (_color: string, text: string) => text };
-  const tui = { terminal: { rows: 24 }, requestRender() {} };
+  const tui = {
+    mode: 'regular' as TuiMode,
+    terminal: { columns: 100, rows: 24 },
+    requestRender() {},
+  };
   type WidgetFactory = (terminalUi: typeof tui, palette: typeof theme) => Panel;
   const widgets = new Map<string, WidgetFactory>();
-  const panels: Array<{ component: Panel; overlay: boolean; close(): void }> = [];
+  const panels: Array<{ component: Panel; overlay: boolean; closed: boolean; close(): void }> = [];
+  let deferCustom = false;
   function custom(
     factory: (
       terminalUi: typeof tui,
@@ -70,7 +75,7 @@ function createHost() {
       keys: object,
       done: (value?: unknown) => void,
     ) => Panel,
-    options?: { overlay?: boolean },
+    options?: { overlay?: boolean; onHandle?(): void },
   ) {
     const { promise, resolve } = Promise.withResolvers<unknown>();
     let closed = false;
@@ -81,7 +86,22 @@ function createHost() {
       resolve(value);
     };
     const component = factory(tui, theme, {}, close);
-    panels.push({ component, overlay: options?.overlay === true, close });
+    const mount = () => {
+      if (closed) return;
+      panels.push({
+        component,
+        overlay: options?.overlay === true,
+        get closed() {
+          return closed;
+        },
+        close,
+      });
+      if (options?.overlay) options.onHandle?.();
+    };
+    if (deferCustom) {
+      deferCustom = false;
+      queueMicrotask(mount);
+    } else mount();
     return promise;
   }
   const ui = {
@@ -185,6 +205,9 @@ function createHost() {
     activeAgents,
     widgets,
     panels,
+    deferNextCustom() {
+      deferCustom = true;
+    },
     theme,
     tui,
     shortcuts,
@@ -241,8 +264,8 @@ function createHost() {
       fs.writeFileSync(info.infoFile, JSON.stringify(info));
       return info;
     },
-    browse(parent = current ?? ctx) {
-      return commands.get('subagents')!.handler('', parent as unknown as ExtensionCommandContext);
+    browse(args = '', parent = current ?? ctx) {
+      return commands.get('subagents')!.handler(args, parent as unknown as ExtensionCommandContext);
     },
     async dispose() {
       try {
@@ -639,6 +662,7 @@ test('orders and pages active and settled records in the current parent', async 
   host.record('foreign', { completedAt: 999 }, host.context('foreign'));
 
   const browsing = host.browse();
+  expect(host.panels[0].overlay).toBe(false);
   const browser = host.panels[0].component;
   expect(browserRows(browser)).toEqual([
     'active-new',
@@ -728,4 +752,107 @@ test('seeds the widget from saved history and updates it from current-session ac
   await host.stop();
   expect(host.widgets.has('pi-subagents')).toBe(false);
   expect(widget.render(100)).toEqual([]);
+});
+
+test('toggles the full widget with the effective manager capacity in regular TUI mode', async () => {
+  host.ctx.mode = 'tui';
+  host.tui.terminal.rows = 36;
+  host.configure({ maxAgents: 12 });
+  await host.start();
+
+  // An edit on disk does not change the cap the running manager was initialized with.
+  host.configure({ maxAgents: 5 });
+  for (let i = 1; i <= 12; i++) {
+    host.managerOptions.onActivityChange!({
+      parentSessionId: 'parent',
+      taskName: `worker-${i}`,
+      status: 'running',
+    });
+  }
+  const widget = host.widgets.get('pi-subagents')!(host.tui, host.theme);
+  expect(widget.render(100).at(-1)).toContain('+7 more · show more ▸');
+
+  // Pi can provide a different UI wrapper for the same parent session.
+  const expanding = host.browse('toggle', { ...host.ctx, ui: { ...host.ctx.ui } });
+  expect(host.panels).toHaveLength(0);
+  await expanding;
+  const expanded = widget.render(100);
+  expect(expanded).toHaveLength(26);
+  expect(expanded[23]).toContain('worker-12');
+  expect(expanded[24]).toContain('Thinking...');
+  expect(expanded.at(-1)).toContain('show less ▴');
+
+  await host.browse('toggle');
+  expect(widget.render(100).at(-1)).toContain('+7 more · show more ▸');
+  expect(host.panels).toHaveLength(0);
+});
+
+test('opens the existing browser from the footer or command when the full list cannot fit', async () => {
+  host.ctx.mode = 'tui';
+  host.tui.mode = 'fullscreen';
+  host.configure({ maxAgents: 12 });
+  await host.start();
+  for (let i = 1; i <= 12; i++) {
+    const taskName = `worker-${i}`;
+    host.record(taskName, { status: 'running', createdAt: i, lastTaskMessage: 'Task preview' });
+    host.managerOptions.onActivityChange!({ parentSessionId: 'parent', taskName, status: 'running' });
+  }
+  const widget = host.widgets.get('pi-subagents')!(host.tui, host.theme);
+  const clickFooter = () => {
+    const lines = widget.render(100);
+    expect(lines.at(-1)).toContain('+7 more · show more ▸');
+    const y = lines.length - 1;
+    const pointer = {
+      button: 'left' as const,
+      x: 99,
+      y,
+      screenX: 99,
+      screenY: y,
+      width: 100,
+      height: lines.length,
+      shift: false,
+      alt: false,
+      ctrl: false,
+    };
+    widget.handleMouse!({ ...pointer, type: 'press' });
+    widget.handleMouse!({ ...pointer, type: 'click' });
+  };
+  clickFooter();
+  clickFooter();
+  await setImmediate();
+  expect(host.panels).toHaveLength(1);
+  expect(host.panels[0].overlay).toBe(true);
+  const browser = host.panels[0].component;
+  browser.render(100);
+  for (let i = 0; i < 11; i++) browser.handleInput!('j');
+  for (const rows of [24, 20]) {
+    host.tui.terminal.rows = rows;
+    const page = browser.render(100);
+    expect(page.length).toBeLessThanOrEqual(rows);
+    expect(page.some((line) => line.startsWith('› worker-1 '))).toBe(true);
+    expect(page.at(-1)).toContain('q/esc: close');
+  }
+  host.panels[0].close();
+  await setImmediate();
+
+  const browsing = host.browse('toggle');
+  expect(host.panels).toHaveLength(2);
+  expect(host.panels[1].overlay).toBe(true);
+  // Pi can drop the component without finishing its custom() promise on a UI reset.
+  host.panels[1].component.dispose?.();
+  let returned = false;
+  void browsing.then(() => {
+    returned = true;
+  });
+  await setImmediate();
+  expect(returned).toBe(true);
+
+  // A footer-triggered overlay that is still mounting must not survive a widget reset.
+  host.tui.terminal.rows = 24;
+  host.deferNextCustom();
+  clickFooter();
+  widget.dispose?.();
+  await setImmediate();
+  expect(host.panels).toHaveLength(3);
+  expect(host.panels[2].closed).toBe(true);
 });

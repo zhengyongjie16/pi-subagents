@@ -156,6 +156,7 @@ export default async function index_(pi: ExtensionAPI) {
   const completionMessageType = 'pi-subagent-completion';
   let activeContext: any;
   let widgetContext: any;
+  let releaseBrowser: (() => void) | undefined;
   // Pi exposes cancellation events, but no persistent interrupted-state query.
   let parentInterrupted = false;
   let pendingActivities: PendingActivity[] = [];
@@ -289,14 +290,14 @@ export default async function index_(pi: ExtensionAPI) {
   };
 
   const refreshAgentWidget = () => {
-    if (activeContext?.mode !== 'tui') return;
+    if (activeContext?.mode !== 'tui' || !manager) return;
     // Recount only on lifecycle events, never on the 200ms rendering ticks.
     const counts = { running: 0, completed: 0, errored: 0, interrupted: 0 };
     for (const status of agentStatuses.values())
       counts[status === 'pending_init' ? 'running' : status]++;
     widgetStatusCounts = counts;
     widgetContext = activeContext;
-    agentWidget.attach(activeContext);
+    agentWidget.attach(activeContext, manager.maxAgents);
   };
 
   const deliverCompletion = (event: AgentCompletionEvent) => {
@@ -374,6 +375,7 @@ export default async function index_(pi: ExtensionAPI) {
     },
     (error) => reportError(error, widgetContext),
     () => widgetStatusCounts,
+    (ctx, isMounted) => browseAgents(ctx, true, isMounted),
   );
   const ensureManager = (ctx: any): AgentManager => {
     activeContext = ctx;
@@ -656,6 +658,7 @@ ${getAgentDefinitionsDescription()}`;
     clearInputActivity();
     const shutdownContext = activeContext ?? ctx;
     activeContext = undefined;
+    releaseBrowser?.();
     agentStatuses.clear();
     agentColors.clear();
     widgetStatusCounts = { running: 0, completed: 0, errored: 0, interrupted: 0 };
@@ -873,10 +876,27 @@ ${getAgentDefinitionsDescription()}`;
 
   type AgentSelection = { task: string; parentSessionId: string };
 
-  async function openAgentBrowser(ctx: ExtensionContext): Promise<void> {
+  async function openAgentBrowser(
+    ctx: ExtensionContext,
+    onDispose: () => void,
+    overlay: boolean,
+    isCurrent: () => boolean,
+  ): Promise<void> {
     const manager = ensureManager(ctx);
     const currentSessionId = parentSessionId(ctx);
+    let close: (() => void) | undefined;
+    const options = overlay
+      ? {
+          overlay: true,
+          overlayOptions: { width: '100%' as const, maxHeight: '100%' as const },
+          // Pi installs overlays asynchronously, after a widget or session may have reset.
+          onHandle: () => {
+            if (!isCurrent()) close?.();
+          },
+        }
+      : undefined;
     return ctx.ui.custom<void>((tui, factoryTheme, _keybindings, done) => {
+      close = () => done();
       let selected = 0;
       let detailOpen = false;
       let disposed = false;
@@ -884,8 +904,8 @@ ${getAgentDefinitionsDescription()}`;
       let displayedSelection: AgentSelection | undefined;
       let cached: string[] | undefined;
       let cachedWidth: number | undefined;
+      let cachedPageSize: number | undefined;
       let snapshot: ReturnType<typeof listBrowserAgents> | undefined;
-      const pageSize = 10;
       const redraw = () => {
         cached = undefined;
         tui.requestRender();
@@ -914,7 +934,12 @@ ${getAgentDefinitionsDescription()}`;
             ? Math.max(0, Math.floor(availableWidth))
             : 0;
           if (width === 0) return [];
-          if (cached && cachedWidth === width) return cached;
+          // The fallback overlay has the full viewport, separate from the input dock.
+          // Allow two lines per agent plus up to nine list and navigation lines.
+          const pageSize = overlay
+            ? Math.max(1, Math.min(10, Math.floor((tui.terminal.rows - 9) / 2)))
+            : 10;
+          if (cached && cachedWidth === width && cachedPageSize === pageSize) return cached;
           const theme = ctx.ui.theme ?? factoryTheme;
           const fg = theme.fg.bind(theme);
           // Navigation, resize and theme changes only repaint the current data snapshot.
@@ -1019,6 +1044,7 @@ ${getAgentDefinitionsDescription()}`;
           lines.push('', fg('dim', 'enter: open  r: refresh  q/esc: close'));
           cached = lines.map((line) => truncateToWidth(line, width));
           cachedWidth = width;
+          cachedPageSize = pageSize;
           return cached;
         },
         handleInput(data: string) {
@@ -1051,18 +1077,38 @@ ${getAgentDefinitionsDescription()}`;
         dispose() {
           disposed = true;
           snapshot = undefined;
+          onDispose();
         },
       };
-    });
+    }, options);
   }
 
-  const browseAgents = async (ctx: ExtensionContext) => {
+  async function browseAgents(
+    ctx: ExtensionContext,
+    overlay = false,
+    isMounted?: () => boolean,
+  ): Promise<void> {
     if (ctx.mode !== 'tui') {
       ctx.ui.notify('Subagent overlays require interactive TUI mode.', 'warning');
       return;
     }
-    await openAgentBrowser(ctx);
-  };
+    if (releaseBrowser) return;
+    const sessionId = parentSessionId(ctx);
+    const { promise: disposed, resolve } = Promise.withResolvers<void>();
+    const release = () => {
+      if (releaseBrowser === release) releaseBrowser = undefined;
+      resolve();
+    };
+    const isCurrent = () =>
+      releaseBrowser === release && isCurrentSession(sessionId) && (isMounted?.() ?? true);
+    releaseBrowser = release;
+    try {
+      // Pi can dispose a browser on reset without settling custom(). Unblock the command anyway.
+      await Promise.race([openAgentBrowser(ctx, release, overlay, isCurrent), disposed]);
+    } finally {
+      release();
+    }
+  }
 
   const shortcut = loadSubagentConfig().shortcut?.trim();
   if (shortcut) {
@@ -1074,6 +1120,10 @@ ${getAgentDefinitionsDescription()}`;
 
   pi.registerCommand('subagents', {
     description: 'Browse subagents',
-    handler: async (_args, ctx) => browseAgents(ctx),
+    handler: async (args, ctx) => {
+      const toggle = args.trim() === 'toggle';
+      if (toggle && ctx.mode === 'tui' && agentWidget.toggle(ctx)) return;
+      await browseAgents(ctx, toggle);
+    },
   });
 }

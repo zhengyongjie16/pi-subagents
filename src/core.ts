@@ -1316,7 +1316,7 @@ export class AgentManager {
   private readonly live = new Map<string, LiveAgent>();
   private readonly shutdownController = new AbortController();
   private readonly reconciliation: Promise<void>;
-  private readonly maxAgents: number;
+  readonly maxAgents: number;
 
   constructor(private readonly options: AgentManagerOptions = {}) {
     ensureBaseDirs();
